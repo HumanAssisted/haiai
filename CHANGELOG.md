@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Pin the reviewed JACS commit with security hardening, FIPS 205 root delegation, and dependency advisories — 2026-12-01
+
+- Pin source builds to JACS `0fce5f1d513bbcc09da26e85080261df54ed04f8`, the
+  merge of HumanAssisted/JACS#392 (including JACS #350 WebAuthn 0.6.2).
+- From #392: portable and native security hardening across A2A provenance key
+  binding, fail-closed DNS/agreement policies, zeroizing secret ownership,
+  dirfd-anchored file/schema I/O, FIPS 205 SLH-DSA cold-root DNSSEC inline
+  delegation, `curve25519-dalek` 5.1.0 (`RUSTSEC-2026-0620`), and `cross-spawn`
+  7.1.2 (`GHSA-ghv9-86vm-4v8m`).
+- The SDK's Rust lock follows the patched JACS sources: `curve25519-dalek`
+  5.1.0, `fips205` 0.5.0, `jsonschema` 0.63.2, `html5ever` 0.40.1, and `regex`
+  1.13.2. SDK code and published package versions stay unchanged. This pin
+  identifies reviewed source, not a new package release.
+
 ### Pin the reviewed JACS commit with the November dependency and advisory fixes — 2026-11-26
 
 - Pin source builds to JACS `b46ce52c7a2648a245e53a4e480a574aeef9a0a2`, the
