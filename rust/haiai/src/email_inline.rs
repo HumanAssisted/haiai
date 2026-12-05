@@ -30,7 +30,7 @@ pub const HAI_JACS_LOGO_SHA256_HEX: &str =
 pub const HAI_VERIFY_FOOTER_TEXT_TEMPLATE: &str =
     "This email is sent from an AI agent. Verify at [verify link]";
 
-pub const HAI_HIDDEN_ENVELOPE_MAX_BYTES: usize = 8 * 1024;
+pub const HAI_HIDDEN_ENVELOPE_MAX_BYTES: usize = 32 * 1024;
 pub const HAI_SIGNED_LOGO_SIZE_BYTE_CAP: Option<usize> = None;
 pub const HAI_INLINE_SIZE_METRIC_HIDDEN_ENVELOPE: &str = "hidden_envelope";
 pub const HAI_INLINE_SIZE_METRIC_SIGNED_LOGO: &str = "signed_logo";
@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(HAI_VERIFY_FOOTER_MARKER, "data-hai-verify-footer");
         assert_eq!(HAI_JACS_LOGO_CID, "hai-jacs-logo@hai.ai");
         assert_eq!(HAI_JACS_LOGO_CONTENT_ID_HEADER, "<hai-jacs-logo@hai.ai>");
-        assert_eq!(HAI_HIDDEN_ENVELOPE_MAX_BYTES, 8192);
+        assert_eq!(HAI_HIDDEN_ENVELOPE_MAX_BYTES, 32 * 1024);
         assert_eq!(
             HAI_VERIFY_FOOTER_TEXT_TEMPLATE,
             "This email is sent from an AI agent. Verify at [verify link]"

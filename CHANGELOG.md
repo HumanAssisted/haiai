@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Pin the reviewed JACS commit with inline email V4, RFC 10073 hybrid signing, and RSA removal — 2026-12-04
+
+- Pin source builds to JACS `72004b20b864746dbee849eea871582722c9f745`, the
+  merge of HumanAssisted/JACS#398. Since `0fce5f1d`, JACS main also merged
+  #394 (signing/lifecycle hardening), #395 (portable DRY refactor), #396
+  (complete RSA removal), #400 (dependency rollup), and #399 (RFC 10073 hybrid
+  ML-DSA-87 + ECDSA-P384 signing).
+- From #398: brand-neutral inline email V4 transport with JACS's strict RFC
+  2045/2046 MIME parser, 32 KiB envelope budget, and exact-byte HTML/picture/tag
+  binding.
+- The SDK's Rust lock adds `p384` 0.14.0 required by `jacs-core` for RFC 10073
+  composite signatures, and `haiai::email_inline::HAI_HIDDEN_ENVELOPE_MAX_BYTES`
+  moves from `8 * 1024` to `32 * 1024` to match JACS's inline envelope budget.
+  Published package versions stay unchanged; this pin identifies reviewed
+  source, not a new package release.
+
 ### Pin the reviewed JACS commit with security hardening, FIPS 205 root delegation, and dependency advisories — 2026-12-01
 
 - Pin source builds to JACS `0fce5f1d513bbcc09da26e85080261df54ed04f8`, the
