@@ -921,7 +921,7 @@ fn build_environment_config(agent_name: &str) -> serde_json::Value {
             },
             "networking": {
                 "type": "limited",
-                "allowed_hosts": ["https://api.hai.ai"],
+                "allowed_hosts": ["hai.ai"],
                 "allow_package_managers": true,
                 "allow_mcp_servers": true
             }
@@ -5048,6 +5048,18 @@ mod tests {
         assert!(
             system.contains("--password-file /workspace/password.txt"),
             "system prompt must reference password-file"
+        );
+    }
+
+    #[test]
+    fn environment_allows_only_the_default_sdk_host() {
+        let env = build_environment_config("test");
+        let networking = &env["config"]["networking"];
+        let sdk_origin = reqwest::Url::parse(haiai::client::DEFAULT_BASE_URL).unwrap();
+        assert_eq!(networking["type"], "limited");
+        assert_eq!(
+            networking["allowed_hosts"],
+            serde_json::json!([sdk_origin.host_str().unwrap()])
         );
     }
 
