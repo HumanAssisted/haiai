@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fix the managed-agent network allowlist — 2026-12-06
+
+- New environments created by `haiai deploy anthropic` allow the bare host
+  `hai.ai` used by the SDK for signed requests.
+
 ### Pin the reviewed JACS commit with inline email V4, RFC 10073 hybrid signing, and RSA removal — 2026-12-04
 
 - Pin source builds to JACS `72004b20b864746dbee849eea871582722c9f745`, the
