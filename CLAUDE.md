@@ -52,6 +52,12 @@ scripts/ci/              # CI enforcement (crypto policy denylist)
 4. **Releases are tag-triggered.** `rust/v*` -> crates.io, `python/v*` -> PyPI, `node/v*` -> npm. Use `make release-*`.
 5. **No HTTP clients outside Rust.** All HTTP calls, auth headers, retry logic, and URL building live in `rust/haiai/`. Python/Node/Go SDKs MUST NOT import httpx, fetch, or net/http for API calls.
 
+## Clean up what you create
+
+- Keep track of what your task creates: worktrees and branches, build outputs and caches (`rust/target/`, `node_modules/`, virtualenvs, Go build output), containers and their volumes, downloads, and scratch or evidence folders. Check free space with `df -h` before heavy builds and again when you finish.
+- When the task's pull request merges or closes, or the task is dropped, remove all of it. First confirm nothing in it is uncommitted, unpushed or still running, and move anything worth keeping into the repo. Then say what you removed and how much space came back.
+- Leave other sessions' and people's worktrees, caches and data alone unless the owner says otherwise. Trim shared caches (kache, the Docker build cache, package caches) only with their own commands, never by deleting their folders.
+
 ## Gotchas
 
 - **JACS lives at `~/personal/JACS/jacs` for local dev.** Never re-implement JACS functionality. Rust patches via the commented `[patch.crates-io]` block in `rust/Cargo.toml`; Node uses `npm run deps:local` (rewrites `@hai.ai/jacs` to `file:../../JACS/jacsnpm`); Python uses `pip install -e ../../JACS/jacspy`. See "Local JACS Development" in AGENTS.md.
