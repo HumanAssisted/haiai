@@ -11,10 +11,17 @@ and roundtrip values against the shared fixture.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import time
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+
+from haiai.a2a import A2ACardRoute, sign_agent_card_v1
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
 CONTRACT_PATH = FIXTURES_DIR / "a2a_verification_contract.json"
@@ -27,6 +34,170 @@ def _load_contract() -> dict[str, Any]:
 
 def _load_a2a_fixture(name: str) -> dict[str, Any]:
     return json.loads((A2A_FIXTURES_DIR / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", _load_a2a_fixture("portable_card.json")["cases"])
+async def test_portable_card(entry: dict[str, Any]) -> None:
+    fixture = _load_a2a_fixture("portable_card.json")
+    template = json.dumps(fixture["template"])
+    signed = fixture["signed"][entry["kid"]]
+    route = A2ACardRoute(
+        fixture["cardUri"],
+        entry["scope"],
+        entry["algorithm"],
+        "weather",
+        entry.get("issuerAlgorithm", "pq2025"),
+        entry["kid"],
+    )
+    evidence = dict(entry, cardUri=route.card_uri, valid=True, freshness="unchecked")
+    calls = []
+
+    async def call(name: str, args: dict[str, str]) -> str:
+        calls.append((name, args))
+        return signed if name == "jacs_a2a_sign" else json.dumps(evidence)
+
+    result = await sign_agent_card_v1(template, route, call)
+    assert calls == [
+        ("jacs_a2a_sign", {"card": template}),
+        ("jacs_a2a_verify", {"card": signed}),
+    ]
+    assert result.card_json == signed
+    assert json.loads(result.jwks_json) == {"keys": [entry["jwk"]]}
+
+    for wrong in (replace(route, jacs_id="other"), replace(route, kid="other")):
+        with pytest.raises(ValueError, match="did not match"):
+            await sign_agent_card_v1(template, wrong, call)
+    with pytest.raises(ValueError, match="invalid A2A"):
+        await sign_agent_card_v1(template, replace(route, kid=" padded "), call)
+    if route.scope == "local_only":
+        with pytest.raises(ValueError, match="did not match"):
+            await sign_agent_card_v1(
+                template, replace(route, issuer_algorithm="pq2025"), call
+            )
+    for field in ("valid", "algorithm", "scope", "cardUri", "kid", "freshness", "jwk"):
+        original = evidence[field]
+        evidence[field] = dict(original, d="private") if field == "jwk" else "mismatch"
+        with pytest.raises(ValueError, match="did not match"):
+            await sign_agent_card_v1(template, route, call)
+        evidence[field] = original
+    card = json.loads(signed)
+    card["signatures"][0]["header"] = {}
+    signed = json.dumps(card)
+    with pytest.raises(ValueError, match="invalid JACS A2A signed card"):
+        await sign_agent_card_v1(template, route, call)
+
+
+@pytest.mark.asyncio
+async def test_portable_card_no_fallback() -> None:
+    uri = _load_a2a_fixture("portable_card.json")["cardUri"]
+    calls = []
+
+    async def fail(name: str, args: dict[str, str]) -> str:
+        calls.append(name)
+        raise RuntimeError("retired")
+
+    for invalid in (
+        A2ACardRoute(uri, "direct_root", "es256", "weather", "pq2025"),
+        A2ACardRoute(uri, "local_only", "pq2025", "weather", "pq2025"),
+        A2ACardRoute(uri, "direct_root", "pq2025", "weather", "pq2025", " kid"),
+    ):
+        with pytest.raises(ValueError, match="invalid A2A"):
+            await sign_agent_card_v1("{}", invalid, fail)
+    assert not calls
+    with pytest.raises(RuntimeError, match="retired"):
+        await sign_agent_card_v1(
+            "{}",
+            A2ACardRoute(uri, "local_only", "pq2025", "weather", "pq2025", "old"),
+            fail,
+        )
+    assert calls == ["jacs_a2a_sign"]
+
+
+@pytest.mark.skipif(
+    not os.getenv("JACS_A2A_CLI"), reason="set JACS_A2A_CLI to the portable jacs binary"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", _load_a2a_fixture("portable_card.json")["cases"])
+async def test_portable_card_with_jacs_mcp(entry: dict[str, Any]) -> None:
+    """Exercise disposable direct and hybrid-issued keys with the real local host."""
+    from mcp import ClientSession, McpError
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    cli = str(Path(os.environ["JACS_A2A_CLI"]).resolve(strict=True))
+    fixture = _load_a2a_fixture("portable_card.json")
+    uri = fixture["cardUri"]
+    algorithm = entry["algorithm"]
+    scoped = entry["scope"] == "local_only"
+    issuer = "mldsa87-ecdsa-p384-sha512" if scoped else "pq2025"
+    root_env = {"JACS_PRIVATE_KEY_PASSWORD": "synthetic-test-issuer-password-9AeB"}
+    scoped_env = {"JACS_PROTOCOL_KEY_PASSWORD": "synthetic-test-protocol-password-J8qP"}
+
+    def run(*args: str, env: dict[str, str]) -> bytes:
+        return subprocess.run(
+            [cli, *args], env=env, capture_output=True, check=True, timeout=60
+        ).stdout
+
+    with TemporaryDirectory() as directory:
+        agent = str(Path(directory) / "agent.json")
+        public = json.loads(
+            run("create", "--output", agent, "--algorithm", issuer, env=root_env)
+        )
+        args = ["--agent", agent, "--card-uri", uri, "--algorithm", algorithm]
+        kid = None
+        if scoped:
+            grant_path = Path(directory) / "grant.json"
+            run(
+                "a2a",
+                "provision",
+                *args,
+                "--expires-at",
+                str(int(time.time()) + 3600),
+                "--output",
+                str(grant_path),
+                env=root_env | scoped_env,
+            )
+            grant = json.loads(grant_path.read_text(encoding="utf-8"))
+            assert grant["issuerAlgorithm"] == issuer
+            kid = grant["kid"]
+            args.extend(["--kid", kid])
+        route = A2ACardRoute(
+            uri, entry["scope"], algorithm, public["agent_id"], issuer, kid
+        )
+        server = StdioServerParameters(
+            command=cli,
+            args=["a2a", "mcp", *args],
+            env=scoped_env if scoped else root_env,
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+
+            async def call(name: str, arguments: dict[str, str]) -> str:
+                reply = await session.call_tool(name, arguments)
+                if reply.isError:
+                    raise RuntimeError("JACS A2A tool failed")
+                assert len(reply.content) == 1 and reply.content[0].type == "text"
+                return reply.content[0].text
+
+            template = json.dumps(fixture["template"])
+            result = await sign_agent_card_v1(template, route, call)
+            extension = json.loads(result.card_json)["capabilities"]["extensions"][0]
+            [jwk] = json.loads(result.jwks_json)["keys"]
+            assert jwk["alg"] == entry["jwk"]["alg"]
+            if scoped:
+                assert extension["params"]["jacsScopedKid"] == kid
+                assert jwk == grant["jwk"]
+                run("a2a", "retire", *args, env=root_env)
+                with pytest.raises((McpError, RuntimeError)):
+                    await sign_agent_card_v1(template, route, call)
+            else:
+                assert extension["params"]["jacsRootKid"] == jwk["kid"]
+                other = str(Path(directory) / "other.json")
+                second = json.loads(run("create", "--output", other, env=root_env))
+                with pytest.raises(ValueError, match="did not match"):
+                    await sign_agent_card_v1(
+                        template, replace(route, jacs_id=second["agent_id"]), call
+                    )
 
 
 def _assert_fields_present(

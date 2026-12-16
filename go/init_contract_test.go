@@ -14,6 +14,7 @@ import (
 )
 
 type initBootstrapRegisterContract struct {
+	HybridAlgorithm   string `json:"hybrid_algorithm"`
 	Method            string `json:"method"`
 	Path              string `json:"path"`
 	AuthRequired      bool   `json:"auth_required"`
@@ -240,6 +241,33 @@ func TestInitContractBootstrapRegister(t *testing.T) {
 func (f *registrationCaptureFFI) RegisterNewAgent(optionsJSON string) (json.RawMessage, error) {
 	f.payloads = append(f.payloads, optionsJSON)
 	return f.response, f.err
+}
+
+func TestRegistrationSigningAlgorithm(t *testing.T) {
+	if HybridAlgorithm != loadInitContractFixture(t).BootstrapRegister.HybridAlgorithm {
+		t.Fatal("hybrid suite differs from the shared bootstrap contract")
+	}
+	for _, algorithm := range []string{"", HybridAlgorithm} {
+		ffi := &registrationCaptureFFI{response: json.RawMessage(`{"agent_id":"registered"}`)}
+		client := &Client{ffi: ffi}
+		_, err := client.RegisterNewAgent(context.Background(), "requested-agent", &RegisterNewAgentOptions{
+			Password: "synthetic-password", Algorithm: algorithm, RegistrationKey: "synthetic-registration-key",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]string
+		if err := json.Unmarshal([]byte(ffi.payloads[0]), &payload); err != nil {
+			t.Fatal(err)
+		}
+		actual, present := payload["algorithm"]
+		if present != (algorithm != "") || actual != algorithm {
+			t.Fatalf("unexpected registration algorithm %q (present=%t)", actual, present)
+		}
+		if payload["registration_key"] != "synthetic-registration-key" {
+			t.Fatal("missing registration key")
+		}
+	}
 }
 
 func TestInitContractRegistrationOutcomes(t *testing.T) {

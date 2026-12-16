@@ -40,6 +40,7 @@ from haiai import config
 from haiai.async_client import AsyncHaiClient
 from haiai.client import (
     DEFAULT_BASE_URL,
+    HYBRID_ALGORITHM,
     MAX_VERIFY_DOCUMENT_BYTES,
     MAX_VERIFY_URL_LEN,
     HaiClient,
@@ -190,6 +191,7 @@ __all__ = [
     "VerifyTextSignature",
     # Constants
     "DEFAULT_BASE_URL",
+    "HYBRID_ALGORITHM",
     "MAX_VERIFY_URL_LEN",
     "MAX_VERIFY_DOCUMENT_BYTES",
     # Convenience functions

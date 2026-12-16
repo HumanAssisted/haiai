@@ -403,6 +403,9 @@ func (c *Client) RotateKeys(ctx context.Context, opts *RotateKeysOptions) (*Rota
 	ffiOpts := map[string]interface{}{
 		"register_with_hai": registerWithHai,
 	}
+	if opts != nil && opts.Algorithm != "" {
+		ffiOpts["algorithm"] = opts.Algorithm
+	}
 	optionsJSON, err := json.Marshal(ffiOpts)
 	if err != nil {
 		return nil, wrapError(ErrSigningFailed, err, "failed to build rotate_keys options")
@@ -1339,6 +1342,9 @@ func (c *Client) RegisterNewAgent(ctx context.Context, agentName string, opts *R
 		if opts.Algorithm != "" {
 			options["algorithm"] = opts.Algorithm
 		}
+		if opts.RegistrationKey != "" {
+			options["registration_key"] = opts.RegistrationKey
+		}
 	}
 
 	optsJSON, err := json.Marshal(options)
@@ -1362,9 +1368,19 @@ func (c *Client) RegisterNewAgent(ctx context.Context, agentName string, opts *R
 // without requiring a local config or existing private key.
 // The endpoint is passed through to the Rust FFI layer as base_url.
 func RegisterNewAgentWithEndpoint(ctx context.Context, endpoint, agentName string, opts *RegisterNewAgentOptions) (*RegisterResult, error) {
-	cl := &Client{
-		endpoint: strings.TrimRight(endpoint, "/"),
+	// Registration bootstraps without an existing identity. Rust creates and
+	// verifies the local signer before it makes the enrollment request.
+	endpoint = strings.TrimRight(endpoint, "/")
+	config, err := json.Marshal(map[string]string{"base_url": endpoint})
+	if err != nil {
+		return nil, wrapError(ErrConfigInvalid, err, "failed to encode registration endpoint")
 	}
+	backend, err := newFFIClientFromConfig(string(config))
+	if err != nil {
+		return nil, wrapError(ErrConfigInvalid, err, "failed to create registration FFI client")
+	}
+	defer backend.Close()
+	cl := &Client{endpoint: endpoint, ffi: backend}
 	return cl.RegisterNewAgent(ctx, agentName, opts)
 }
 

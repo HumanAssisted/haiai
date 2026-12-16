@@ -9,6 +9,56 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { signAgentCardV1, type A2ACardRoute } from '../src/a2a.js';
+
+describe('portable Agent Cards', () => {
+  const fixture = JSON.parse(readFileSync(resolve(__dirname, '../../fixtures/a2a/portable_card.json'), 'utf-8'));
+  const template = JSON.stringify(fixture.template);
+  for (const entry of fixture.cases) {
+    it(`checks ${entry.scope} ${entry.algorithm} before publishing the JACS key`, async () => {
+      const route: A2ACardRoute = {
+        cardUri: fixture.cardUri, scope: entry.scope, algorithm: entry.algorithm,
+        kid: entry.kid, jacsId: 'weather', issuerAlgorithm: entry.issuerAlgorithm ?? 'pq2025',
+      };
+      const signed = fixture.signed[entry.kid];
+      const evidence = { ...entry, cardUri: fixture.cardUri, valid: true, freshness: 'unchecked' };
+      const calls: unknown[] = [];
+      const result = await signAgentCardV1(template, route, async (name, args) => {
+        calls.push([name, args]);
+        return name === 'jacs_a2a_sign' ? signed : JSON.stringify(evidence);
+      });
+      expect(calls).toEqual([
+        ['jacs_a2a_sign', { card: template }], ['jacs_a2a_verify', { card: signed }],
+      ]);
+      expect(result.cardJson).toBe(signed);
+      expect(JSON.parse(result.jwksJson)).toEqual({ keys: [entry.jwk] });
+      for (const wrong of [{ ...route, jacsId: 'other' }, { ...route, kid: 'other' }]) {
+        await expect(signAgentCardV1(template, wrong, async name =>
+          name === 'jacs_a2a_sign' ? signed : JSON.stringify(evidence),
+        )).rejects.toThrow('did not match');
+      }
+      await expect(signAgentCardV1(template, route, async () => '{')).rejects.toThrow('invalid JACS A2A tool response');
+      for (const change of [
+        { valid: false }, { scope: 'other' }, { cardUri: 'other' }, { algorithm: 'other' },
+        { kid: 'other' }, { freshness: 'other' }, { jwk: { ...entry.jwk, d: 'private' } },
+      ]) {
+        await expect(signAgentCardV1(template, route, async name =>
+          name === 'jacs_a2a_sign' ? signed : JSON.stringify({ ...evidence, ...change }),
+        )).rejects.toThrow('did not match');
+      }
+    });
+  }
+  it('never signs for a missing scoped key or retries on failure', async () => {
+    const route = { cardUri: fixture.cardUri, scope: 'local_only', algorithm: 'pq2025', jacsId: 'weather', issuerAlgorithm: 'pq2025', kid: '' } as const;
+    let calls = 0;
+    const fail = async () => { calls++; throw new Error('retired'); };
+    await expect(signAgentCardV1(template, route, fail)).rejects.toThrow('invalid A2A');
+    await expect(signAgentCardV1(template, { ...route, kid: ' padded ' }, fail)).rejects.toThrow('invalid A2A');
+    expect(calls).toBe(0);
+    await expect(signAgentCardV1(template, { ...route, kid: 'old' }, fail)).rejects.toThrow('retired');
+    expect(calls).toBe(1);
+  });
+});
 
 // Load the canonical contract fixture.
 const CONTRACT_PATH = resolve(__dirname, '../../fixtures/a2a_verification_contract.json');

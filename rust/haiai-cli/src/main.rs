@@ -117,7 +117,7 @@ enum Commands {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         register: bool,
 
-        /// Signing algorithm (default: pq2025)
+        /// JACS signing algorithm. Use mldsa87-ecdsa-p384-sha512 for hybrid ML-DSA-87 and P-384.
         #[arg(long, default_value = "pq2025")]
         algorithm: String,
 
@@ -330,7 +330,11 @@ enum Commands {
     },
 
     /// Rotate this agent's cryptographic keys
-    Rotate,
+    Rotate {
+        /// Omit to keep the current suite. Select mldsa87-ecdsa-p384-sha512 to upgrade to hybrid.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        algorithm: Option<String>,
+    },
 
     /// Migrate a legacy agent to the current schema
     Migrate,
@@ -1385,15 +1389,10 @@ fn registration_summary(response: &haiai::RegistrationResult) -> String {
 }
 
 async fn enroll_existing_identity(
-    config_path: Option<&std::path::Path>,
+    provider: LocalJacsProvider,
     key: &str,
     domain: Option<String>,
-    storage: Option<&str>,
 ) -> anyhow::Result<()> {
-    validate_registration_key(Some(key))?;
-    let provider = LocalJacsProvider::from_config_path(config_path, storage).context(
-        "failed to load the existing local identity; no identity was created or replaced",
-    )?;
     let saved_config = provider.config_path().to_path_buf();
     let reg_options = RegisterAgentOptions {
         agent_json: provider.export_agent_json()?,
@@ -1423,8 +1422,7 @@ async fn enroll_existing_identity(
         registration_summary(&response).replace(key, "[redacted]")
     );
     if let Some(email) = response.email.as_deref().filter(|s| !s.is_empty()) {
-        let cache_result = LocalJacsProvider::from_config_path(Some(&saved_config), None)
-            .and_then(|provider| provider.update_config_email(email));
+        let cache_result = client.jacs_provider().update_config_email(email);
         if cache_result.is_err() {
             eprintln!("The server returned an address, but it could not be cached locally. Preserve this registration outcome; do not resubmit enrollment to fix the cache.");
         }
@@ -1665,12 +1663,17 @@ async fn main() -> anyhow::Result<()> {
 
             if register {
                 println!("\nRegistering with HAI...");
+                let provider = LocalJacsProvider::from_created_agent(
+                    &result,
+                    &options.password,
+                    effective_storage.as_deref(),
+                )
+                .context("failed to load the newly created identity for enrollment")?;
                 enroll_existing_identity(
-                    Some(std::path::Path::new(&result.config_path)),
+                    provider,
                     key.as_deref()
                         .expect("registration key validated before creation"),
                     domain,
-                    effective_storage.as_deref(),
                 )
                 .await?;
             } else {
@@ -1680,13 +1683,15 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Register { key, config_path } => {
-            enroll_existing_identity(
+            validate_registration_key(Some(&key))?;
+            let provider = LocalJacsProvider::from_config_path(
                 config_path.as_deref().map(std::path::Path::new),
-                &key,
-                None,
                 effective_storage.as_deref(),
             )
-            .await?;
+            .context(
+                "failed to load the existing local identity; no identity was created or replaced",
+            )?;
+            enroll_existing_identity(provider, &key, None).await?;
         }
 
         Commands::Mcp => {
@@ -2072,11 +2077,14 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        Commands::Rotate => {
+        Commands::Rotate { algorithm } => {
             let client = load_client()?;
 
             let result = client
-                .rotate_keys(None)
+                .rotate_keys(Some(&haiai::RotateKeysOptions {
+                    algorithm,
+                    ..Default::default()
+                }))
                 .await
                 .context("key rotation failed")?;
 
@@ -3443,6 +3451,22 @@ mod tests {
     }
 
     #[test]
+    fn parse_init_hybrid() {
+        let cli = Cli::parse_from([
+            "haiai",
+            "init",
+            "--name",
+            "myagent",
+            "--algorithm",
+            haiai::HYBRID_ALGORITHM,
+            "--register=false",
+        ]);
+        assert!(
+            matches!(cli.command, Commands::Init { algorithm, .. } if algorithm == haiai::HYBRID_ALGORITHM)
+        );
+    }
+
+    #[test]
     fn parse_init() {
         let cli = Cli::parse_from([
             "haiai",
@@ -4398,7 +4422,12 @@ mod tests {
     #[test]
     fn parse_rotate() {
         let cli = Cli::parse_from(["haiai", "rotate"]);
-        assert!(matches!(cli.command, Commands::Rotate));
+        assert!(matches!(cli.command, Commands::Rotate { algorithm: None }));
+        let cli = Cli::parse_from(["haiai", "rotate", "--algorithm", haiai::HYBRID_ALGORITHM]);
+        assert!(
+            matches!(cli.command, Commands::Rotate { algorithm: Some(algorithm) } if algorithm == haiai::HYBRID_ALGORITHM)
+        );
+        assert!(Cli::try_parse_from(["haiai", "rotate", "--algorithm", ""]).is_err());
     }
 
     #[test]

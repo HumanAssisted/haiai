@@ -14,6 +14,12 @@ vi.mock('@hai.ai/jacs', () => {
     async load(_configPath: string) {
       callOrder.push('load');
     }
+    exportAgent() {
+      return JSON.stringify({ jacsId: 'fixture', jacsVersion: 'v1' });
+    }
+    getPublicKeyPem() {
+      return 'loaded JACS public key';
+    }
   }
   return {
     JacsAgent: MockJacsAgent,
@@ -43,6 +49,48 @@ describe('HaiClient.create password option', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('preserves legacy registration delegation without comparing a semver to a key version', async () => {
+    const { HaiClient } = await import('../src/client.js');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    const client = await HaiClient.create({ configPath });
+    const register = vi.fn(async () => ({ jacs_id: 'fixture' }));
+    client._setFFIAdapter(createMockFFI({ register }));
+    await client.register();
+    expect(register).toHaveBeenCalledWith({});
+  });
+
+  it('blocks exports when the loaded key does not match a committed hybrid rotation', async () => {
+    const { HaiClient, HYBRID_ALGORITHM } = await import('../src/client.js');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    const client = await HaiClient.create({ configPath });
+    const rotateKeys = vi.fn(async () => ({ jacs_id: 'fixture', new_version: 'v2' }));
+    client._setFFIAdapter(createMockFFI({ rotateKeys }));
+    await expect(client.rotateKeys({ algorithm: HYBRID_ALGORITHM })).rejects.toThrow(/rotation result/);
+    expect(rotateKeys).toHaveBeenCalledWith({ algorithm: HYBRID_ALGORITHM });
+    expect(() => client.exportKeys()).toThrow(/unavailable after rotation/);
+  });
+
+  it('exports the loaded signed identity and JACS key together for enrollment', async () => {
+    const { HaiClient, HYBRID_ALGORITHM } = await import('../src/client.js');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    await writeFile(configPath, JSON.stringify({
+      jacs_agent_id_and_version: 'fixture:v1',
+      jacs_agent_key_algorithm: HYBRID_ALGORITHM,
+      jacs_key_directory: './keys',
+    }));
+    const client = await HaiClient.create({ configPath });
+    expect(client.exportKeys().publicKeyPem).toBe('loaded JACS public key');
+    const register = vi.fn(async () => ({ agent_id: 'registered', jacs_id: 'fixture' }));
+    client._setFFIAdapter(createMockFFI({ register }));
+    await client.register();
+    expect(register).toHaveBeenCalledWith({
+      agent_json: JSON.stringify({ jacsId: 'fixture', jacsVersion: 'v1' }),
+      public_key_pem: 'loaded JACS public key',
+    });
+    await expect(client.register({ publicKeyPem: 'wrong key' })).rejects.toThrow(/loaded JACS key/);
+    expect(register).toHaveBeenCalledOnce();
   });
 
   it('passes password to agent via setPrivateKeyPassword before load', async () => {

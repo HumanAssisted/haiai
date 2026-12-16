@@ -92,6 +92,34 @@ def build_jacs_auth_header_with_key(jacs_id: str, version: str, agent: Any) -> s
     return build_jacs_auth_header()
 
 
+def registration_material(cfg: AgentConfig, public_key: str | None) -> tuple[str, str]:
+    """Export the loaded JACS identity and public key as an inseparable pair."""
+    from haiai import config
+
+    if config._loaded_config_is_canonical:
+        agent = config._get_native_agent()
+        agent_json = agent.export_agent()
+        pem = agent.get_public_key_pem()
+        doc = json.loads(agent_json)
+        if doc.get("jacsId") != cfg.jacs_id or doc.get("jacsVersion") != cfg.version:
+            raise HaiAuthError(
+                "Loaded JACS identity differs from the registration config"
+            )
+        if public_key is not None and public_key.strip() != pem.strip():
+            raise HaiAuthError(
+                "Registration key material differs from the loaded JACS key"
+            )
+        return agent_json, pem
+
+    # Legacy Python configs predate the signed canonical JACS config.
+    from haiai.client import _read_public_key_pem, create_agent_document
+
+    agent = config.get_agent()
+    pem = _read_public_key_pem(cfg)
+    document = create_agent_document(agent=agent, name=cfg.name, version=cfg.version)
+    return json.dumps(document, indent=2), pem if public_key is None else public_key
+
+
 def rotation_config(config_path: str | None) -> tuple[AgentConfig, Path]:
     """Pin rotation to the config authenticated by the loaded Python signer."""
     from haiai import config as config_mod
@@ -108,6 +136,16 @@ def rotation_config(config_path: str | None) -> tuple[AgentConfig, Path]:
             "identity currently loaded by haiai.config.load()."
         )
     return cfg, loaded_path
+
+
+def rotation_algorithm(cfg: AgentConfig, requested: str | None) -> str | None:
+    """Keep the legacy PQ target and let JACS retain a composite identity."""
+    if requested is not None:
+        return requested
+    if cfg.algorithm in ("ed25519", "ring-Ed25519"):
+        return "pq2025"
+    # No override preserves the authenticated current suite in JACS.
+    return None
 
 
 def validate_rotation_client(

@@ -1,5 +1,11 @@
+// Native JACS canonicalizes composite public keys as RFC 10073 SPKI.
+#[cfg(feature = "jacs-crate")]
+pub use jacs::crypt::normalize_public_key_pem;
+
+#[cfg(not(feature = "jacs-crate"))]
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
+#[cfg(not(feature = "jacs-crate"))]
 fn armor_key_data(raw: &[u8], block_type: &str) -> String {
     let encoded = STANDARD.encode(raw);
     let mut pem = String::with_capacity(encoded.len() + block_type.len() * 2 + 64);
@@ -18,11 +24,9 @@ fn armor_key_data(raw: &[u8], block_type: &str) -> String {
     pem
 }
 
-/// Convert JACS public-key bytes into canonical PEM text for HAI APIs.
-///
-/// JACS may keep public keys in raw algorithm-specific byte form (for example,
-/// Ed25519 and pq2025) or as PEM text. This helper preserves existing PEM
-/// blocks and otherwise ASCII-armors the exact key bytes without lossy decoding.
+/// With no local JACS runtime, preserve already formatted keys or wrap opaque
+/// bytes. Supply composite keys as SPKI from the signing provider.
+#[cfg(not(feature = "jacs-crate"))]
 #[must_use]
 pub fn normalize_public_key_pem(raw: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(raw) {

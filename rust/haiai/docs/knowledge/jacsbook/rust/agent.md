@@ -16,7 +16,7 @@ Capabilities for A2A interoperability live in A2A Agent Cards. The JACS agent do
 ## Creating Your First Agent
 
 ```bash
-jacs init
+jacs-compat init
 ```
 
 This creates:
@@ -28,8 +28,8 @@ This creates:
 ## Manual Creation
 
 ```bash
-jacs config create
-jacs agent create --create-keys true
+jacs-compat config create
+jacs-compat agent create --create-keys true
 ```
 
 ## Custom Agent Definition
@@ -49,7 +49,7 @@ Create an agent definition file:
 Then create the agent:
 
 ```bash
-jacs agent create --create-keys true -f my-agent.json
+jacs-compat agent create --create-keys true -f my-agent.json
 ```
 
 ## Agent Types
@@ -67,7 +67,7 @@ New agents hold two key roles:
 
 | Role | Algorithm | Purpose |
 |------|-----------|---------|
-| `native_root` | `pq2025` (default) or `ring-Ed25519` | Signs native JACS documents. Creation honors explicit Ed25519 selection. Rotation preserves the current algorithm unless Ed25519 explicitly upgrades to `pq2025`; downgrade is rejected. |
+| `native_root` | `pq2025` (default), opt-in `mldsa87-ecdsa-p384-sha512` (current source), or `ring-Ed25519` | Signs native JACS documents. Creation honors explicit algorithm selection. Rotation preserves the current algorithm unless explicitly upgraded (`ed25519` → `pq2025`/`mldsa87-ecdsa-p384-sha512`, `pq2025` → `mldsa87-ecdsa-p384-sha512`); downgrades are rejected. |
 | `ecosystem_signing` | `ES256` (ECDSA P-256) | Compatibility credential for ecosystems that require classical signatures (JWKS/DID/A2A). Never signs native documents. |
 
 Use `ed25519` as the user-facing creation label; configuration and signed
@@ -89,10 +89,10 @@ permissions as the native root.
 ## Verifying Agents
 
 ```bash
-jacs agent verify
-jacs agent verify -a ./path/to/agent.json
-jacs agent verify --require-dns
-jacs agent verify --require-strict-dns
+jacs-compat agent verify
+jacs-compat agent verify -a ./path/to/agent.json
+jacs-compat agent verify --require-dns
+jacs-compat agent verify --require-strict-dns
 ```
 
 ## HTTP protocol helpers

@@ -1,22 +1,101 @@
 package haiai
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"reflect"
 	"testing"
 )
 
+func TestPortableAgentCards(t *testing.T) {
+	data, err := os.ReadFile("../fixtures/a2a/portable_card.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		CardURI  string
+		Template json.RawMessage
+		Signed   map[string]string
+		Cases    []map[string]any
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range fixture.Cases {
+		route := A2ACardRoute{CardURI: fixture.CardURI, Scope: entry["scope"].(string),
+			Algorithm: entry["algorithm"].(string), JacsID: "weather", IssuerAlgorithm: "pq2025", KID: entry["kid"].(string)}
+		if route.Scope == "local_only" {
+			route.IssuerAlgorithm = entry["issuerAlgorithm"].(string)
+		}
+		signed := fixture.Signed[route.KID]
+		entry["cardUri"] = route.CardURI
+		entry["valid"] = true
+		entry["freshness"] = "unchecked"
+		calls := 0
+		call := func(ctx context.Context, name string, args map[string]string) (string, error) {
+			calls++
+			if name == "jacs_a2a_sign" && len(args) == 1 && args["card"] == string(fixture.Template) {
+				return signed, nil
+			}
+			if name != "jacs_a2a_verify" || len(args) != 1 || args["card"] != signed {
+				t.Fatalf("unexpected MCP call %q", name)
+			}
+			reply, err := json.Marshal(entry)
+			return string(reply), err
+		}
+		result, err := SignAgentCardV1(context.Background(), string(fixture.Template), route, call)
+		if err != nil || calls != 2 || result.CardJSON != signed {
+			t.Fatalf("unexpected result for %v: %v", route, err)
+		}
+		var jwks map[string]any
+		if err := json.Unmarshal([]byte(result.JWKSJSON), &jwks); err != nil || !reflect.DeepEqual(jwks, map[string]any{"keys": []any{entry["jwk"]}}) {
+			t.Fatal("verified JWK did not survive discovery")
+		}
+		for _, field := range []string{"valid", "scope", "algorithm", "kid", "cardUri", "freshness", "jwk.d"} {
+			original := entry[field]
+			if field == "jwk.d" {
+				entry["jwk"].(map[string]any)["d"] = "private"
+			} else {
+				entry[field] = "mismatch"
+			}
+			if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), route, call); err == nil {
+				t.Fatalf("accepted %s mismatch", field)
+			}
+			delete(entry["jwk"].(map[string]any), "d")
+			entry[field] = original
+		}
+		wrong := route
+		wrong.JacsID = "other"
+		if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), wrong, call); err == nil {
+			t.Fatal("wrong issuer accepted")
+		}
+		wrong = route
+		wrong.KID = " padded "
+		calls = 0
+		if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), wrong, call); err == nil || calls != 0 {
+			t.Fatal("padded key permitted signing")
+		}
+		if route.Scope == "local_only" {
+			calls = 0
+			route.KID = ""
+			if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), route, call); err == nil || calls != 0 {
+				t.Fatal("missing scoped key permitted signing")
+			}
+		}
+	}
+}
+
 // a2aVerificationContract mirrors the shared canonical fixture structure.
 type a2aVerificationContract struct {
-	WrappedArtifact           map[string]interface{}   `json:"wrappedArtifact"`
-	WrappedArtifactSchema     map[string]interface{}   `json:"wrappedArtifactSchema"`
-	VerificationResultSchema  map[string]interface{}   `json:"verificationResultSchema"`
-	VerificationResultExample map[string]interface{}   `json:"verificationResultExample"`
-	TrustAssessmentSchema     map[string]interface{}   `json:"trustAssessmentSchema"`
-	TrustAssessmentExample    map[string]interface{}   `json:"trustAssessmentExample"`
-	AgentCardSchema           map[string]interface{}   `json:"agentCardSchema"`
-	ChainOfCustodySchema      map[string]interface{}   `json:"chainOfCustodySchema"`
+	WrappedArtifact           map[string]interface{} `json:"wrappedArtifact"`
+	WrappedArtifactSchema     map[string]interface{} `json:"wrappedArtifactSchema"`
+	VerificationResultSchema  map[string]interface{} `json:"verificationResultSchema"`
+	VerificationResultExample map[string]interface{} `json:"verificationResultExample"`
+	TrustAssessmentSchema     map[string]interface{} `json:"trustAssessmentSchema"`
+	TrustAssessmentExample    map[string]interface{} `json:"trustAssessmentExample"`
+	AgentCardSchema           map[string]interface{} `json:"agentCardSchema"`
+	ChainOfCustodySchema      map[string]interface{} `json:"chainOfCustodySchema"`
 }
 
 func loadA2AContract(t *testing.T) a2aVerificationContract {

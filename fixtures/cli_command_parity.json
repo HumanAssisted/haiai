@@ -65,7 +65,7 @@
     },
     {
       "name": "rotate",
-      "args": []
+      "args": ["algorithm:string?"]
     },
     {
       "name": "migrate",

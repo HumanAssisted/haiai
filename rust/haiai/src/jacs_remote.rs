@@ -1203,16 +1203,17 @@ struct RemoteVerifier {
     /// `<signer_id>.public.pem` files materialized for the inline-text /
     /// image `DefaultKeyResolver` chain (signer ids are UUIDs — filename-safe).
     key_dir: tempfile::TempDir,
-    /// `agent_id:version` → PEM bytes.
+    /// `agent_id:version` → canonical raw key bytes for JACS verification.
     keys: std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>,
 }
 
-/// JACS stores public keys as raw algorithm-specific bytes; PEM is base64
-/// armor over those exact bytes (`jacs::crypt::normalize_public_key_pem`).
-/// Signature blocks hash the RAW bytes, so verification must use them. This
-/// accepts either form and returns raw bytes.
+/// JACS signs the hash of the raw key. Composite PEM contains SPKI, so
+/// recover the components through JACS before verifying the hash.
 #[cfg(feature = "jacs-crate")]
 fn public_key_to_raw(bytes: &[u8]) -> Vec<u8> {
+    if let Ok(raw) = jacs::crypt::decode_composite_public_key_bytes(bytes) {
+        return raw;
+    }
     if let Ok(text) = std::str::from_utf8(bytes) {
         let trimmed = text.trim();
         if trimmed.contains("BEGIN PUBLIC KEY") {
@@ -1226,6 +1227,47 @@ fn public_key_to_raw(bytes: &[u8]) -> Vec<u8> {
         }
     }
     bytes.to_vec()
+}
+
+/// Cache the same key for document verification and the PEM-based
+/// media resolver. A conflicting algorithm or key must fail before caching.
+#[cfg(feature = "jacs-crate")]
+fn registry_key_to_raw(
+    pem: &str,
+    reported: Option<Vec<u8>>,
+    algorithm: Option<&str>,
+) -> Result<Vec<u8>> {
+    use jacs::protocol::SigningAlgorithm;
+    let hybrid = Some(SigningAlgorithm::CompositeMldsa87P384);
+    let pin = algorithm
+        .map(|label| {
+            SigningAlgorithm::from_wire_str(label)
+                .ok_or_else(|| HaiError::Provider("unsupported registry key algorithm".into()))
+        })
+        .transpose()?;
+    let from_pem = jacs::crypt::decode_composite_public_key_bytes(pem.as_bytes()).ok();
+    let from_raw = reported
+        .as_deref()
+        .and_then(|key| jacs::crypt::decode_composite_public_key_bytes(key).ok());
+    if pin == hybrid || from_pem.is_some() || from_raw.is_some() {
+        let raw =
+            from_pem.ok_or_else(|| HaiError::Provider("invalid hybrid registry PEM".into()))?;
+        if (algorithm.is_some() && algorithm != Some(crate::HYBRID_ALGORITHM))
+            || (reported.is_some() && from_raw.as_ref() != Some(&raw))
+        {
+            return Err(HaiError::Provider(
+                "inconsistent hybrid registry key or algorithm".into(),
+            ));
+        }
+        return Ok(raw);
+    }
+    let raw = public_key_to_raw(pem.as_bytes());
+    if raw.is_empty() || reported.is_some_and(|bytes| bytes != raw) {
+        return Err(HaiError::Provider(
+            "inconsistent registry key material".into(),
+        ));
+    }
+    Ok(raw)
 }
 
 #[cfg(feature = "jacs-crate")]
@@ -1252,7 +1294,7 @@ impl<P: JacsProvider> RemoteJacsProvider<P> {
         Ok(self.verifier.get().expect("verifier initialized above"))
     }
 
-    /// Fetch + cache a signer's public key (PEM bytes) from the public
+    /// Fetch + cache a signer's public key (raw bytes) from the public
     /// key-lookup endpoint; also materialize `<agent_id>.public.pem` into the
     /// verifier key_dir for the media/inline resolver. No auth header — the
     /// endpoint is public and cache-friendly.
@@ -1289,17 +1331,31 @@ impl<P: JacsProvider> RemoteJacsProvider<P> {
                     "key lookup for {agent_id}:{version} returned no public_key"
                 ))
             })?;
-        // Verification needs the RAW key bytes (the signature's publicKeyHash
-        // is computed over them). Prefer the explicit raw field; fall back to
-        // un-armoring the PEM.
-        let raw = match response.get("public_key_raw_b64").and_then(Value::as_str) {
-            Some(encoded) => jacs::crypt::base64_decode(encoded).map_err(|e| {
+        let reported = response
+            .get("public_key_raw_b64")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| HaiError::Provider("invalid registry public_key_raw_b64".into()))
+            })
+            .transpose()?
+            .filter(|encoded| !encoded.is_empty())
+            .map(jacs::crypt::base64_decode)
+            .transpose()
+            .map_err(|e| {
                 HaiError::Provider(format!(
                     "key lookup for {agent_id}:{version}: bad public_key_raw_b64: {e}"
                 ))
-            })?,
-            None => public_key_to_raw(pem.as_bytes()),
-        };
+            })?;
+        let algorithm = response
+            .get("algorithm")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| HaiError::Provider("invalid registry algorithm".into()))
+            })
+            .transpose()?;
+        let raw = registry_key_to_raw(pem, reported, algorithm)?;
         // The media/inline DefaultKeyResolver reads PEM files. `agent_id`
         // originates from the document under verification, so gate the
         // filename on a strict charset (registry ids are UUIDs) — defense in
@@ -1520,6 +1576,37 @@ mod tests {
             },
         )
         .expect("provider")
+    }
+
+    #[cfg(feature = "jacs-crate")]
+    #[test]
+    fn hybrid_lookup_recovers_raw_key_from_jacs_spki() {
+        let (agent, _) =
+            jacs::simple::SimpleAgent::ephemeral(Some(crate::HYBRID_ALGORITHM)).unwrap();
+        let key = agent.get_public_key().unwrap();
+        let pem = crate::key_format::normalize_public_key_pem(&key);
+        assert_eq!(public_key_to_raw(pem.as_bytes()), key);
+        let pin = Some(crate::HYBRID_ALGORITHM);
+        assert_eq!(registry_key_to_raw(&pem, None, pin).unwrap(), key);
+        assert_eq!(
+            registry_key_to_raw(&pem, Some(key.clone()), pin).unwrap(),
+            key
+        );
+        assert!(registry_key_to_raw(&pem, Some(vec![0; 32]), pin).is_err());
+        assert!(registry_key_to_raw(&pem, None, Some("pq2025")).is_err());
+        assert!(registry_key_to_raw(&pem, None, Some("")).is_err());
+        assert!(registry_key_to_raw(&pem, None, Some(" ")).is_err());
+        assert!(registry_key_to_raw(&pem, None, Some("id-MLDSA87-ECDSA-P384-SHA512")).is_err());
+        assert!(registry_key_to_raw(&pem, None, Some("id-mldsa87-ecdsa-p384-sha512")).is_err());
+        assert!(registry_key_to_raw("invalid", Some(key), pin).is_err());
+        let (other, _) = jacs::simple::SimpleAgent::ephemeral(Some("ed25519")).unwrap();
+        let pem = other.get_public_key_pem().unwrap();
+        let key = other.get_public_key().unwrap();
+        assert_eq!(
+            registry_key_to_raw(&pem, Some(key.clone()), Some("ed25519")).unwrap(),
+            key
+        );
+        assert!(registry_key_to_raw(&pem, Some(vec![0; 32]), Some("ed25519")).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

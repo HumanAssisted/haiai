@@ -15,6 +15,7 @@ class AgentConfig:
     version: str
     key_dir: str
     jacs_id: Optional[str] = None
+    algorithm: Optional[str] = None
 
 
 @dataclass

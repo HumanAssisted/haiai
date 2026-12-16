@@ -484,6 +484,83 @@ def test_save_memory_local_path_through_native_binding(
         )
 
 
+def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
+    """The signed JACS identity advertised at bootstrap signs later requests."""
+    from jacs import SimpleAgent
+
+    from haiai import HYBRID_ALGORITHM, HaiClient, config, register_new_agent
+
+    captured = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            captured.append((self.path, self.headers.get("Authorization"), body))
+            response = b'{"agent_id":"registration-id"}'
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        path = tmp_path / "hybrid.config.json"
+        keys = tmp_path / "keys"
+        monkeypatch.setenv("HAI_URL", url)
+        monkeypatch.setenv("JACS_CONFIG_PATH", str(tmp_path / "previous.json"))
+        monkeypatch.setenv("JACS_DEFAULT_STORAGE", "fs")
+        monkeypatch.setenv("JACS_KEYCHAIN_BACKEND", "disabled")
+        result = register_new_agent(
+            "hybrid-hosted",
+            "owner@example.test",
+            hai_url=url,
+            key_dir=str(keys),
+            config_path=str(path),
+            algorithm=HYBRID_ALGORITHM,
+            quiet=True,
+        )
+        assert len(captured) == 1
+        endpoint, auth, payload = captured[0]
+        assert endpoint == _INIT_CONTRACT["bootstrap_register"]["path"]
+        assert auth is None
+        assert not list(keys.glob("jacs.ecosystem.*"))
+        signed = json.loads(payload["agent_json"])
+        assert signed["jacsId"] == result.jacs_id
+        assert signed["jacsSignature"]["signingAlgorithm"] == HYBRID_ALGORITHM
+        agent = SimpleAgent.load(str(path))
+        assert agent.get_public_key_pem().encode() == base64.b64decode(
+            payload["public_key"], validate=True
+        )
+        header = HaiClient().build_request_auth_header("GET", f"{url}/api/v1/agents/me")
+        claims = _unverified_request_auth_claims(header)
+        assert claims["keyId"] == f"{signed['jacsId']}:{signed['jacsVersion']}"
+        assert claims["signingAlgorithm"] == HYBRID_ALGORITHM
+
+        assert config.is_loaded()
+        assert config.get_config().algorithm == HYBRID_ALGORITHM
+        original = path.read_bytes()
+        config.save()
+        assert path.read_bytes() == original
+        preview = HaiClient().register(url, preview=True)
+        assert json.loads(json.loads(preview.payload_json)["agent_json"]) == signed
+        rotation = HaiClient().rotate_keys(register_with_hai=False)
+        assert rotation.jacs_id == signed["jacsId"]
+        assert config.get_config().algorithm == HYBRID_ALGORITHM
+        assert not list(keys.glob("jacs.ecosystem.*"))
+    finally:
+        config.reset()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def _unverified_request_auth_claims(header: str) -> dict[str, Any]:
     """Inspect transport fields only; cryptographic verification stays in JACS."""
     assert re.fullmatch(r"JACS v2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", header)

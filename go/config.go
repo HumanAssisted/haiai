@@ -41,6 +41,28 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, wrapError(ErrConfigInvalid, err, "failed to parse config: %s", path)
 	}
 
+	// JACS writes one signed identity reference in its canonical config.
+	// Never combine that ID with a legacy version or key location.
+	var canonical struct {
+		Identity *string `json:"jacs_agent_id_and_version"`
+		KeyDir   *string `json:"jacs_key_directory"`
+	}
+	if err := json.Unmarshal(data, &canonical); err != nil {
+		return nil, wrapError(ErrConfigInvalid, err, "invalid JACS config: %s", path)
+	}
+	if canonical.Identity != nil {
+		id, version, ok := strings.Cut(*canonical.Identity, ":")
+		if !ok || strings.Contains(version, ":") || strings.TrimSpace(id) == "" || strings.TrimSpace(version) == "" ||
+			canonical.KeyDir == nil || strings.TrimSpace(*canonical.KeyDir) == "" ||
+			(cfg.JacsID != "" && cfg.JacsID != id) {
+			return nil, newError(ErrConfigInvalid, "invalid or conflicting canonical JACS identity")
+		}
+		cfg.JacsID, cfg.JacsAgentVersion = id, version
+		cfg.JacsKeyDir = *canonical.KeyDir
+		if !filepath.IsAbs(cfg.JacsKeyDir) {
+			cfg.JacsKeyDir = filepath.Join(filepath.Dir(path), cfg.JacsKeyDir)
+		}
+	}
 	return &cfg, nil
 }
 

@@ -31,6 +31,118 @@ fn load_a2a_fixture(name: &str) -> Value {
     serde_json::from_str(&data).expect("decode a2a fixture")
 }
 
+#[tokio::test]
+async fn portable_cards_pin_the_session_and_publish_only_verified_public_keys() {
+    use haiai::{sign_agent_card_v1, A2ACardRoute};
+    use serde_json::json;
+
+    let fixture = load_a2a_fixture("portable_card.json");
+    let template = fixture["template"].to_string();
+    for case in fixture["cases"].as_array().unwrap() {
+        let scope = case["scope"].as_str().unwrap();
+        let route = A2ACardRoute {
+            card_uri: fixture["cardUri"].as_str().unwrap(),
+            scope,
+            algorithm: case["algorithm"].as_str().unwrap(),
+            kid: case["kid"].as_str(),
+            jacs_id: "weather",
+            issuer_algorithm: case["issuerAlgorithm"].as_str().unwrap_or("pq2025"),
+        };
+        let signed = fixture["signed"][route.kid.unwrap()].as_str().unwrap();
+        let mut evidence = case.clone();
+        evidence["valid"] = json!(true);
+        evidence["cardUri"] = fixture["cardUri"].clone();
+        evidence["freshness"] = json!("unchecked");
+        let mut calls = 0;
+        let result = sign_agent_card_v1(&template, route, |name, args| {
+            calls += 1;
+            std::future::ready(Ok(match calls {
+                1 => {
+                    assert_eq!(name, "jacs_a2a_sign");
+                    assert_eq!(args, json!({"card":template}));
+                    signed.to_owned()
+                }
+                2 => {
+                    assert_eq!(name, "jacs_a2a_verify");
+                    assert_eq!(args, json!({"card":signed}));
+                    evidence.to_string()
+                }
+                _ => panic!("unexpected retry"),
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result.card_json, signed);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.jwks_json).unwrap(),
+            json!({"keys":[case["jwk"]]})
+        );
+        for field in [
+            "valid",
+            "scope",
+            "algorithm",
+            "kid",
+            "cardUri",
+            "freshness",
+            "jwk.d",
+        ] {
+            let mut bad = evidence.clone();
+            if field == "jwk.d" {
+                bad["jwk"]["d"] = json!("private");
+            } else {
+                bad[field] = json!("mismatch");
+            }
+            let result = sign_agent_card_v1(&template, route, |name, _| {
+                std::future::ready(Ok(if name == "jacs_a2a_sign" {
+                    signed.to_owned()
+                } else {
+                    bad.to_string()
+                }))
+            })
+            .await;
+            assert!(result.is_err(), "accepted {field} mismatch");
+        }
+        for wrong in [
+            A2ACardRoute {
+                jacs_id: "other",
+                ..route
+            },
+            A2ACardRoute {
+                kid: Some("other"),
+                ..route
+            },
+        ] {
+            assert!(sign_agent_card_v1(&template, wrong, |name, _| {
+                std::future::ready(Ok(if name == "jacs_a2a_sign" {
+                    signed.to_owned()
+                } else {
+                    evidence.to_string()
+                }))
+            })
+            .await
+            .is_err());
+        }
+        for missing in [
+            A2ACardRoute {
+                kid: Some(" padded "),
+                ..route
+            },
+            A2ACardRoute {
+                kid: None,
+                scope: "local_only",
+                ..route
+            },
+        ] {
+            assert!(sign_agent_card_v1(&template, missing, |_, _| async {
+                panic!("unexpected signing")
+            })
+            .await
+            .is_err());
+        }
+    }
+}
+
 /// Assert that all fields from required_fields exist in obj.
 fn assert_fields_present(label: &str, obj: &Value, required_fields: &Value) {
     let obj_map = obj.as_object().unwrap_or_else(|| {

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Opt in to hybrid identities and scoped A2A credentials — 2026-12-15
+
+- Pin source builds to JACS `5d7db7858d99`. The release check requires a patched JACS release before publishing any SDK.
+- Rust, Python, Node, Go and the CLI can provision a composite ML-DSA-87 and ECDSA P-384 identity. Default provisioning stays on `pq2025`. An existing hybrid key keeps both components on rotation.
+- Use a trusted local JACS MCP session for scoped A2A card signing, verification and public key discovery. Existing discovery helpers remain available.
+
 ### Patch ML-DSA verification — 2026-12-15
 
 - Update the Rust SDK lockfile to `fips204` 0.5.1 for RUSTSEC-2026-0682. Rebuild and redeploy affected binaries to pick up the fix. Existing keys and signing settings stay unchanged.

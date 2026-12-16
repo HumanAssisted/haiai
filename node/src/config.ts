@@ -223,6 +223,10 @@ function loadLegacy(json: Record<string, unknown>, configDir: string): AgentConf
  *   presence of `jacsAgentName` + `jacsAgentVersion` + `jacsKeyDir`.
  */
 export async function loadConfig(configPath?: string): Promise<AgentConfig> {
+  return (await loadConfigWithFormat(configPath)).config;
+}
+
+export async function loadConfigWithFormat(configPath?: string): Promise<{ config: AgentConfig; canonical: boolean }> {
   const resolvedPath = configPath
     ?? process.env.JACS_CONFIG_PATH
     ?? './jacs.config.json';
@@ -236,10 +240,10 @@ export async function loadConfig(configPath?: string): Promise<AgentConfig> {
   const isLegacy = LEGACY_FIELDS.every((k) => typeof json[k] === 'string' && (json[k] as string).length > 0);
 
   if (isCanonical) {
-    return loadCanonical(json, configDir);
+    return { config: await loadCanonical(json, configDir), canonical: true };
   }
   if (isLegacy) {
-    return loadLegacy(json, configDir);
+    return { config: loadLegacy(json, configDir), canonical: false };
   }
 
   const missingCanonical = CANONICAL_FIELDS.filter((k) => !(typeof json[k] === 'string' && (json[k] as string).length > 0));

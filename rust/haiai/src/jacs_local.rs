@@ -37,7 +37,7 @@ use crate::types::{
 /// This adapter loads the local agent configured by `jacs.config.json` and
 /// delegates signing operations to JACS runtime methods.
 pub struct LocalJacsProvider {
-    agent: Mutex<jacs::agent::Agent>,
+    agent: Arc<Mutex<jacs::agent::Agent>>,
     jacs_id: String,
     algorithm: String,
     config_path: PathBuf,
@@ -196,6 +196,45 @@ impl LocalJacsProvider {
         config_path: Option<&Path>,
         storage_label: Option<&str>,
     ) -> Result<Self> {
+        Self::load_config(config_path, storage_label, None, true)
+    }
+
+    /// Load the identity just created for enrollment. Keep the creation
+    /// password local to this call and reject a different identity or suite
+    /// before disclosing the registration key to the server.
+    pub fn from_created_agent(
+        created: &CreateAgentResult,
+        password: &str,
+        storage_label: Option<&str>,
+    ) -> Result<Self> {
+        let provider = Self::load_config(
+            Some(Path::new(&created.config_path)),
+            storage_label,
+            Some(password),
+            false,
+        )?;
+        let lookup = provider
+            .agent
+            .lock()
+            .map_err(|e| HaiError::Provider(e.to_string()))?
+            .get_lookup_id()
+            .map_err(|e| HaiError::Provider(e.to_string()))?;
+        if lookup != format!("{}:{}", created.agent_id, created.version)
+            || provider.algorithm != created.algorithm
+        {
+            return Err(HaiError::Provider(
+                "loaded JACS identity or algorithm differs from the newly created agent".into(),
+            ));
+        }
+        Ok(provider)
+    }
+
+    fn load_config(
+        config_path: Option<&Path>,
+        storage_label: Option<&str>,
+        password: Option<&str>,
+        apply_env_overrides: bool,
+    ) -> Result<Self> {
         let _config_env_lock = lock_jacs_config_env();
         let config_path = resolve_jacs_config_path(config_path);
         let mut config = jacs::config::Config::from_file(&config_path.display().to_string())
@@ -209,9 +248,11 @@ impl LocalJacsProvider {
         // config_dir is #[serde(skip)] metadata that must survive env overrides
         // so that Agent::from_config resolves storage paths relative to the
         // config file, not CWD. See Issue 024.
-        let saved_config_dir = config.config_dir().map(std::path::PathBuf::from);
-        config.apply_env_overrides();
-        config.set_config_dir(saved_config_dir);
+        if apply_env_overrides {
+            let saved_config_dir = config.config_dir().map(std::path::PathBuf::from);
+            config.apply_env_overrides();
+            config.set_config_dir(saved_config_dir);
+        }
         canonicalize_config_dirs(&mut config, &config_path)?;
         let document_dir = resolve_config_relative_path(
             &config_path,
@@ -245,7 +286,7 @@ impl LocalJacsProvider {
         };
         let jacs_config_env = JacsConfigEnvSnapshot::from_config(&config);
 
-        let agent = jacs::agent::Agent::from_config(config, None).map_err(|e| {
+        let agent = jacs::agent::Agent::from_config(config, password).map_err(|e| {
             HaiError::Provider(format!(
                 "failed to load JACS agent from {}: {e}",
                 config_path.display()
@@ -267,39 +308,6 @@ impl LocalJacsProvider {
             )
         })?;
 
-        // Resolve DocumentService when a storage backend was requested.
-        // service_from_agent takes ownership of the Arc<Mutex<Agent>>, so we
-        // pass the agent to it and reload a fresh agent for provider use.
-        let (agent, document_service) = if validated_label.is_some() {
-            let agent_arc = Arc::new(Mutex::new(agent));
-            let doc_service = service_from_agent(agent_arc).map_err(|e| {
-                HaiError::Provider(format!(
-                    "failed to resolve document service for '{}': {e}",
-                    storage_label.unwrap_or("unknown")
-                ))
-            })?;
-            // Reload a fresh agent for the provider's own signing operations.
-            let mut reload_config = jacs::config::Config::from_file(
-                &config_path.display().to_string(),
-            )
-            .map_err(|e| {
-                HaiError::Provider(format!("failed to reload config for provider agent: {e}"))
-            })?;
-            let saved_dir = reload_config.config_dir().map(std::path::PathBuf::from);
-            reload_config.apply_env_overrides();
-            reload_config.set_config_dir(saved_dir);
-            canonicalize_config_dirs(&mut reload_config, &config_path)?;
-            if let Some(label) = &validated_label {
-                reload_config.merge(default_storage_override(label));
-            }
-            let agent = jacs::agent::Agent::from_config(reload_config, None).map_err(|e| {
-                HaiError::Provider(format!("failed to reload JACS agent for provider: {e}",))
-            })?;
-            (agent, Some(doc_service))
-        } else {
-            (agent, None)
-        };
-
         #[cfg(not(target_arch = "wasm32"))]
         let document_dir = if validated_label.as_deref() == Some("fs") {
             agent
@@ -311,8 +319,21 @@ impl LocalJacsProvider {
             document_dir
         };
 
+        // DocumentService signs with the supplied agent. Share the same
+        // signer that rotation replaces, so storage never retains the old key.
+        let agent = Arc::new(Mutex::new(agent));
+        let document_service = if let Some(label) = &validated_label {
+            Some(service_from_agent(Arc::clone(&agent)).map_err(|e| {
+                HaiError::Provider(format!(
+                    "failed to resolve document service for '{label}': {e}"
+                ))
+            })?)
+        } else {
+            None
+        };
+
         Ok(Self {
-            agent: Mutex::new(agent),
+            agent,
             jacs_id,
             algorithm,
             config_path,
@@ -354,11 +375,20 @@ impl LocalJacsProvider {
         let mut params = CreateAgentParams {
             name: options.name.clone(),
             password: options.password.clone(),
+            // HAI only registers the native identity. Provision any protocol
+            // compatibility key separately through JACS when it is needed.
+            no_compat_key: true,
             ..CreateAgentParams::default()
         };
 
         if let Some(v) = &options.algorithm {
-            params.algorithm = v.clone();
+            if v.trim().is_empty() {
+                return Err(HaiError::Provider(
+                    "algorithm must be a non-empty string".into(),
+                ));
+            }
+            params.algorithm = jacs::crypt::resolve_new_agent_algorithm(v)
+                .map_err(|e| HaiError::Provider(e.to_string()))?;
         }
         if let Some(v) = &options.data_directory {
             params.data_directory = v.clone();
@@ -382,7 +412,13 @@ impl LocalJacsProvider {
             params.default_storage = v.clone();
         }
 
+        let requested = params.algorithm.clone();
         let info = Self::create_agent(params)?;
+        if info.algorithm != requested {
+            return Err(HaiError::Provider(
+                "new JACS identity does not use the requested signing algorithm".into(),
+            ));
+        }
         Ok(map_agent_info(info))
     }
 
@@ -975,7 +1011,21 @@ impl JacsProvider for LocalJacsProvider {
     }
 
     fn algorithm(&self) -> &str {
-        &self.algorithm
+        // After a suite upgrade the configuration at initial load is stale.
+        // The provider trait borrows its label, so use JACS's static name.
+        let Ok(agent) = self.agent.lock() else {
+            return "unknown";
+        };
+        let Some(current) = agent.get_key_algorithm() else {
+            return "unknown";
+        };
+        if current == &self.algorithm {
+            return &self.algorithm;
+        }
+        jacs::crypt::supported_private_key_algorithms()
+            .into_iter()
+            .find(|label| *label == current)
+            .unwrap_or("unknown")
     }
 
     fn canonical_json(&self, value: &Value) -> Result<String> {
@@ -1194,10 +1244,16 @@ impl JacsProvider for LocalJacsProvider {
     }
 
     fn export_agent_json(&self) -> Result<String> {
-        let simple = self.load_simple_agent()?;
-        simple
-            .export_agent()
-            .map_err(|e| HaiError::Provider(format!("failed to export JACS agent json: {e}")))
+        // Export the same in-memory identity used by public_key_pem and
+        // request auth. A fresh config lookup could resolve a different key.
+        let agent = self
+            .agent
+            .lock()
+            .map_err(|e| HaiError::Provider(e.to_string()))?;
+        let value = agent
+            .get_value()
+            .ok_or_else(|| HaiError::Provider("local JACS agent is not loaded".to_string()))?;
+        Ok(serde_json::to_string_pretty(value)?)
     }
 
     fn update_agent(&self, new_agent_data: &str) -> Result<UpdateAgentResult> {
@@ -2953,6 +3009,131 @@ mod tests {
             relative_restart.agent_email_from_config().as_deref(),
             Some("canonical@example.test")
         );
+    }
+
+    #[test]
+    fn hybrid_upgrade_replaces_the_document_store_signer() {
+        let _guard = crate::test_support::env_lock();
+        let (_dir, path) = crate::test_support::create_test_agent("upgrade-storage");
+        let provider = LocalJacsProvider::from_config_path(Some(&path), Some("fs")).unwrap();
+        let rotated = provider
+            .rotate_with_algorithm(Some(crate::HYBRID_ALGORITHM))
+            .unwrap();
+        assert_eq!(provider.algorithm(), crate::HYBRID_ALGORITHM);
+        let stored = provider
+            .sign_and_store(&serde_json::json!({"content":"rotated"}))
+            .unwrap();
+        let doc: Value = serde_json::from_str(&stored.json).unwrap();
+        assert_eq!(
+            doc["jacsSignature"]["signingAlgorithm"],
+            crate::HYBRID_ALGORITHM
+        );
+        assert_eq!(doc["jacsSignature"]["agentVersion"], rotated.new_version);
+        assert_eq!(
+            doc["jacsSignature"]["publicKeyHash"],
+            rotated.new_public_key_hash
+        );
+    }
+
+    #[test]
+    fn hybrid_creation_enrollment_and_request_auth_share_one_identity() {
+        use jacs::protocol::{
+            verify_request_auth_header_with_trusted_key_and_algorithm_without_replay as verify,
+            SigningAlgorithm,
+        };
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../fixtures/init_contract.json")).unwrap();
+        assert_eq!(
+            fixture["bootstrap_register"]["hybrid_algorithm"],
+            crate::HYBRID_ALGORITHM
+        );
+        assert_eq!(
+            fixture["bootstrap_register"]["default_algorithm"],
+            CreateAgentParams::default().algorithm
+        );
+        let _guard = crate::test_support::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let options = CreateAgentOptions {
+            name: "hybrid-request-auth".into(),
+            password: "TestPass!123".into(),
+            algorithm: Some(crate::HYBRID_ALGORITHM.into()),
+            config_path: Some(root.join("jacs.config.json").display().to_string()),
+            data_directory: Some(root.join("data").display().to_string()),
+            key_directory: Some(root.join("keys").display().to_string()),
+            default_storage: Some("fs".into()),
+            ..Default::default()
+        };
+        let mut created = LocalJacsProvider::create_agent_with_options(&options).unwrap();
+        assert_eq!(created.algorithm, crate::HYBRID_ALGORITHM);
+        assert!(
+            !Path::new(&jacs::keystore::compat::ecosystem_private_key_path(
+                &created.key_directory,
+            ))
+            .exists()
+        );
+        assert!(
+            !Path::new(&jacs::keystore::compat::ecosystem_public_key_path(
+                &created.key_directory,
+            ))
+            .exists()
+        );
+        // Enrollment must not switch to another identity selected by the shell.
+        let _stale = TestJacsEnvOverrideGuard::set(&[
+            ("JACS_AGENT_KEY_ALGORITHM", "pq2025".into()),
+            ("JACS_AGENT_ID_AND_VERSION", "different:version".into()),
+            (
+                "JACS_KEY_DIRECTORY",
+                root.join("unrelated").display().to_string(),
+            ),
+        ]);
+        let provider =
+            LocalJacsProvider::from_created_agent(&created, &options.password, Some("fs")).unwrap();
+        let document: Value = serde_json::from_str(&provider.export_agent_json().unwrap()).unwrap();
+        assert_eq!(document["jacsId"], created.agent_id);
+        assert_eq!(document["jacsVersion"], created.version);
+        assert_eq!(
+            document["jacsSignature"]["signingAlgorithm"],
+            crate::HYBRID_ALGORITHM
+        );
+        let pem = provider.public_key_pem().unwrap();
+        let raw = jacs::crypt::decode_composite_public_key_bytes(pem.as_bytes()).unwrap();
+        assert_eq!(pem, jacs::crypt::normalize_public_key_pem(&raw));
+        let id = format!("{}:{}", created.agent_id, created.version);
+        let url = "https://hai.example/api/items/a%2Fb?x=%2B&x=two";
+        let body = b"\x00\xff\r\n";
+        let header = provider
+            .build_request_auth_header("PATCH", url, body, "hai.example")
+            .unwrap();
+        let check = |algorithm, entity: &[u8]| {
+            verify(
+                &header,
+                &raw,
+                algorithm,
+                &id,
+                "PATCH",
+                url,
+                entity,
+                "hai.example",
+                60,
+            )
+        };
+        check(SigningAlgorithm::CompositeMldsa87P384, body).unwrap();
+        assert!(check(SigningAlgorithm::CompositeMldsa87P384, b"changed").is_err());
+        assert!(check(SigningAlgorithm::Pq2025, body).is_err());
+        let client = crate::HaiClient::with_default_url(provider).unwrap();
+        client
+            .jacs_provider()
+            .update_config_email("fixture@example.test")
+            .unwrap();
+        let cached =
+            LocalJacsProvider::from_created_agent(&created, &options.password, None).unwrap();
+        assert_eq!(
+            cached.agent_email_from_config().as_deref(),
+            Some("fixture@example.test")
+        );
+        created.algorithm = "pq2025".into();
+        assert!(LocalJacsProvider::from_created_agent(&created, &options.password, None).is_err());
     }
 
     #[test]

@@ -12,10 +12,10 @@ concurrency:
 
 env:
   # Validate every release surface against this exact reviewed source pin.
-  JACS_REF: 72004b20b864746dbee849eea871582722c9f745
-  JACS_VERSION: 0.16.1
-  JACS_CORE_VERSION: 0.16.1
-  JACS_NPM_VERSION: 0.16.1
+  JACS_REF: 5d7db7858d9960df59104fd8517812bb74a59f9d
+  JACS_VERSION: 0.17.0
+  JACS_CORE_VERSION: 0.17.0
+  JACS_NPM_VERSION: 0.17.0
 
 jobs:
   native-package-layout:

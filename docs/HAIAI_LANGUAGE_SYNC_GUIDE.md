@@ -65,24 +65,25 @@ These must match in all SDKs.
 
 ### Canonical dependency pins
 
-When updating Rust integrations, use these canonical upstream repos as references:
+The Rust binding uses the sibling JACS checkout under `archive/native` and
+`jacs-core`. [Source CI](../.github/workflows/test.yml) verifies commit
+`5d7db7858d9960df59104fd8517812bb74a59f9d` with `make check-jacs-versions JACS_SOURCE_DIR=../JACS`.
+This reviewed 0.17.0 source contains fixes made after the 0.17.0 release.
 
-1. `~/personal/JACS/jacs`
-2. `~/personal/JACS/jacs-mcp`
+For a release, first confirm the coordinated JACS release includes #420 and
+`fips204` 0.5.1 or later. Check out its `crate/v` tag, run
+`make bump-jacs-version V=<released-version>`, review the Rust, Node and Python
+lockfiles, then run `make check-versions` and
+`make check-jacs-release JACS_SOURCE_DIR=../JACS`. The release gate rejects the
+development SHA, versions below 0.17.1 and missing registry artifacts.
 
-The checked-in JACS dependencies target `0.16.1`. Check language manifests and
-run `make check-jacs-versions` and `make check-versions` before release. Local path
-overrides are development inputs, not evidence of published-package parity.
-
-[CI's JACS source checkout](../.github/workflows/test.yml) pins
-`42847adb6d12dfaeefac14fa9771c872f2b41758`, JACS main after the 0.16.1 release,
-validated for this integration. Each job shallow-fetches that exact commit,
-checks it out with detached HEAD, and runs
-`make check-jacs-versions JACS_SOURCE_DIR=...` against the fetched source. The
-check compares its native and portable core manifests with the separate CI
-`JACS_VERSION`, `JACS_CORE_VERSION`, and `JACS_NPM_VERSION` expectations and all
-SDK package pins. Version bumps update those expectations and the source ref.
-HAIAI source remains at `0.4.1`; its registry release is still pending.
+Use `mldsa87-ecdsa-p384-sha512` explicitly in registration and provisioning
+options for a composite identity. The SDK exposes `HYBRID_ALGORITHM` in Rust,
+Python and Node, and `HybridAlgorithm` in Go. Preserve this profile across
+restarts and key rotation. For hybrid identity authentication, decode the
+registered public PEM through JACS and pass its canonical raw composite
+bytes and expected algorithm to request verification. A2A card signing uses
+a separately configured [local MCP session](A2A_INTEGRATION_ROADMAP.md).
 
 ### Authentication header format
 

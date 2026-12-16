@@ -269,19 +269,9 @@ class AsyncHaiClient:
         cfg = get_config()
 
         if agent_json is None:
-            from haiai.config import get_agent
-            from haiai.client import _read_public_key_pem
-
-            agent = get_agent()
-            pub_pem = _read_public_key_pem(cfg)
-            agent_doc = create_agent_document(
-                agent=agent,
-                name=cfg.name,
-                version=cfg.version,
+            agent_json, public_key = _client_shared.registration_material(
+                cfg, public_key
             )
-            agent_json = json.dumps(agent_doc, indent=2)
-            if public_key is None:
-                public_key = pub_pem
 
         payload: dict[str, Any] = {"agent_json": agent_json}
         if is_mediator is not None:
@@ -496,7 +486,7 @@ class AsyncHaiClient:
         hai_url: Optional[str] = None,
         register_with_hai: bool = True,
         config_path: Optional[str] = None,
-        algorithm: str = "pq2025",
+        algorithm: Optional[str] = None,
     ) -> RotationResult:
         """Rotate the agent's cryptographic keys (async).
 
@@ -512,7 +502,10 @@ class AsyncHaiClient:
         )
         try:
             rotation = await ffi.rotate_keys(
-                {"register_with_hai": register_with_hai, "algorithm": algorithm}
+                {
+                    "register_with_hai": register_with_hai,
+                    "algorithm": _client_shared.rotation_algorithm(cfg, algorithm),
+                }
             )
         except Exception as exc:
             raise HaiAuthError(f"Key rotation failed: {exc}") from exc
@@ -837,7 +830,9 @@ class AsyncHaiClient:
     ) -> ExtractMediaSignatureResult:
         """Extract a payload, optionally scanning the LSB channel with ``robust=True``."""
         ffi = self._get_ffi()
-        data = await ffi.extract_media_signature(path, {"raw_payload": raw_payload, "robust": robust})
+        data = await ffi.extract_media_signature(
+            path, {"raw_payload": raw_payload, "robust": robust}
+        )
         return ExtractMediaSignatureResult(
             present=bool(data.get("present", False)),
             payload=data.get("payload"),

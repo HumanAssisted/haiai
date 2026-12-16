@@ -238,6 +238,8 @@ type DeleteUsernameResult struct {
 
 // RotateKeysOptions configures key rotation behavior.
 type RotateKeysOptions struct {
+	// Algorithm upgrades the signing profile explicitly. Empty preserves it.
+	Algorithm string
 	// RegisterWithHai controls whether to re-register with HAI after local
 	// rotation. Default: true (when called with nil options).
 	RegisterWithHai *bool
@@ -262,17 +264,22 @@ type RotationResult struct {
 	SignedAgentJSON string `json:"signed_agent_json"`
 }
 
+// HybridAlgorithm selects a JACS identity requiring ML-DSA-87 and ECDSA P-384.
+const HybridAlgorithm = "mldsa87-ecdsa-p384-sha512"
+
 // RegisterNewAgentOptions configures RegisterNewAgent behavior.
 type RegisterNewAgentOptions struct {
-	Domain        string
-	Description   string
-	OwnerEmail    string
-	Password      string
-	KeyDirectory  string
-	DataDirectory string
-	ConfigPath    string
-	Algorithm     string
-	Quiet         bool
+	Domain          string
+	Description     string
+	OwnerEmail      string
+	Password        string
+	KeyDirectory    string
+	DataDirectory   string
+	ConfigPath      string
+	RegistrationKey string
+	// Leave empty for pq2025 or select HybridAlgorithm explicitly.
+	Algorithm string
+	Quiet     bool
 }
 
 // RegisterResult is the result of RegisterNewAgent. The FFI returns a merged

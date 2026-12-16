@@ -18,7 +18,7 @@ Enable observability features in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-jacs = { version = "0.3", features = ["observability"] }
+jacs = { version = "=0.16.1", features = ["otlp-logs", "otlp-metrics", "otlp-tracing"] }
 ```
 
 | Feature | Description |

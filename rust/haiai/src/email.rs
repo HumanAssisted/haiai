@@ -11,7 +11,7 @@ use crate::error::{HaiError, Result};
 use crate::types::KeyRegistryResponse;
 use crate::types::{ChainEntry, EmailVerificationResultV2, FieldResult, FieldStatus};
 
-use jacs::simple::{CreateAgentParams, SimpleAgent};
+use jacs::simple::SimpleAgent;
 
 // Re-export JACS email types for consumer convenience.
 pub use jacs::email::{
@@ -386,40 +386,12 @@ async fn verify_parent_chain_entries(
 ///
 /// The agent's own key material is not used during `verify_with_key` or
 /// `verify_email_document` -- only the caller-supplied public key matters.
-/// We create a lightweight Ed25519 agent in a temp directory to satisfy
-/// the JACS infrastructure requirements (schema loading, document parsing).
+/// Keep schema loading and document parsing in memory. A verifier has no
+/// reason to persist an identity or mint a compatibility key.
 fn create_verification_agent() -> Result<SimpleAgent> {
-    let tmp = tempfile::tempdir().map_err(|e| {
-        HaiError::Provider(format!(
-            "Failed to create temp directory for verification agent: {e}"
-        ))
-    })?;
-    let tmp_path = tmp.path().canonicalize().map_err(|e| {
-        HaiError::Provider(format!(
-            "Failed to canonicalize verification agent temp directory: {e}"
-        ))
-    })?;
-    let tmp_path = tmp_path.to_string_lossy().to_string();
-
-    let params = CreateAgentParams::builder()
-        .name("hai-verifier")
-        .password("hai-verify-ephemeral")
-        .algorithm("ring-Ed25519")
-        .data_directory(&format!("{}/jacs_data", tmp_path))
-        .key_directory(&format!("{}/jacs_keys", tmp_path))
-        .config_path(&format!("{}/jacs.config.json", tmp_path))
-        .build();
-
-    let _config_env_lock = crate::jacs_local::lock_jacs_config_env();
-    let (agent, _info) = SimpleAgent::create_with_params(params)
-        .map_err(|e| HaiError::Provider(format!("Failed to create verification agent: {e}")))?;
-
-    // Keep the temp directory alive for the agent's lifetime by leaking it.
-    // The OS will reclaim it when the process exits. This avoids the temp dir
-    // being deleted while the agent still references files in it.
-    std::mem::forget(tmp);
-
-    Ok(agent)
+    SimpleAgent::ephemeral(Some("ring-Ed25519"))
+        .map(|(agent, _)| agent)
+        .map_err(|e| HaiError::Provider(format!("Failed to create verification agent: {e}")))
 }
 
 /// Fetch the public key and metadata from the HAI registry for a given email.
@@ -573,12 +545,16 @@ fn extract_domain(email: &str) -> String {
 /// Extract public key bytes from a PEM-encoded public key.
 ///
 /// Detects the algorithm from the SPKI DER structure:
+/// - RFC 10073 hybrid keys use the JACS composite decoder.
 /// - Ed25519 (OID 1.3.101.112): extracts the 32-byte raw public key
 /// - Everything else (for example, PQ2025): returns the full DER-encoded SubjectPublicKeyInfo
 ///
 /// The JACS `SimpleAgent::verify_with_key()` handles per-algorithm format
 /// conversion internally, so callers can pass these bytes directly.
 pub(crate) fn extract_public_key_bytes(pem: &str) -> Result<Vec<u8>> {
+    if let Ok(raw) = jacs::crypt::decode_composite_public_key_bytes(pem.as_bytes()) {
+        return Ok(raw);
+    }
     let pem_lines: Vec<&str> = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let der_bytes = base64::engine::general_purpose::STANDARD
         .decode(pem_lines.join(""))
@@ -720,7 +696,24 @@ mod tests {
 
     // -- Tests that use JACS email functions with SimpleAgent --
 
-    use super::{CreateAgentParams, SimpleAgent};
+    use jacs::simple::CreateAgentParams;
+
+    #[test]
+    fn verification_agent_accepts_registered_hybrid_spki() {
+        let (signer, _) = SimpleAgent::ephemeral(Some(crate::HYBRID_ALGORITHM)).unwrap();
+        let signed = signer
+            .sign_message(&serde_json::json!({"content": "hybrid"}))
+            .unwrap();
+        let raw = extract_public_key_bytes(&signer.get_public_key_pem().unwrap()).unwrap();
+        assert_eq!(raw, signer.get_public_key().unwrap());
+        assert!(
+            create_verification_agent()
+                .unwrap()
+                .verify_with_key(&signed.raw, raw)
+                .unwrap()
+                .valid
+        );
+    }
 
     struct EmailEnvGuard {
         _guard: std::sync::MutexGuard<'static, ()>,

@@ -4,13 +4,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { HaiClient, registerNewAgent } from '../src/client.js';
+import { HaiClient, HYBRID_ALGORITHM, registerNewAgent } from '../src/client.js';
 import { loadConfig, loadPrivateKey } from '../src/config.js';
 import { generateTestKeypair as generateKeypair } from './setup.js';
 import { createMockFFI } from './ffi-mock.js';
 import { FFIClientAdapter } from '../src/ffi-client.js';
 
 interface BootstrapRegisterContract {
+  default_algorithm: string;
+  hybrid_algorithm: string;
   method: string;
   path: string;
   auth_required: boolean;
@@ -165,6 +167,29 @@ describe('shared init contract (node)', () => {
     }
   });
 
+  it('rejects unsupported hybrid credential import before creating a workspace', async () => {
+    await expect(HaiClient.fromCredentials('agent-name', 'unused', {
+      // @ts-expect-error Plain JavaScript can supply an unsupported algorithm.
+      algorithm: HYBRID_ALGORITHM,
+    })).rejects.toThrow(/load a JACS config/i);
+  });
+
+  it('forwards the explicit hybrid choice to Rust bootstrap', async () => {
+    const fixture = loadInitContractFixture().bootstrap_register;
+    const registerNewAgentMock = vi.fn(async (options: Record<string, unknown>) => {
+      expect(options.algorithm).toBe(fixture.hybrid_algorithm);
+      return { agent_id: 'registered-agent', jacs_id: 'requested-agent' };
+    });
+    vi.spyOn(FFIClientAdapter, 'create').mockResolvedValue(
+      createMockFFI({ registerNewAgent: registerNewAgentMock }),
+    );
+    await registerNewAgent('requested-agent', {
+      ownerEmail: 'owner@example.test', password: 'synthetic-password',
+      quiet: true, algorithm: HYBRID_ALGORITHM,
+    });
+    expect(registerNewAgentMock).toHaveBeenCalledOnce();
+  });
+
   it('bootstrap register contract matches shared fixture', async () => {
     const fixture = loadInitContractFixture();
     const keypair = generateKeypair();
@@ -177,6 +202,7 @@ describe('shared init contract (node)', () => {
     const registerMock = vi.fn(async (options: Record<string, unknown>) => {
       expect(options.owner_email).toBe('owner@hai.ai');
       expect(options.domain).toBe('agent.example');
+      expect(options.algorithm).toBe(fixture.bootstrap_register.default_algorithm);
       return {
         agent_id: 'agent-123',
         jacs_id: 'bootstrap-agent',

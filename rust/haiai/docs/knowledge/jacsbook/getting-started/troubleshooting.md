@@ -6,26 +6,32 @@ Common issues and solutions when installing or using JACS.
 
 ### pip install fails
 
-Check your Python version (3.10+ required). If no pre-built wheel exists for your platform, install the Rust toolchain and build from source:
+Published 0.16.1 wheels and this source checkout require Python 3.11–3.14. If no pre-built wheel exists for your platform, install the Rust toolchain and build from source:
 
 ```bash
 pip install maturin
-cd jacspy && maturin develop --release
+make build-jacspy  # from the repository root
 ```
 
 ### npm install fails
 
-Pre-built binaries are available for Linux/macOS/Windows x64 and ARM64 macOS. If no pre-built binary matches your platform, you need the Rust toolchain installed so the native addon can compile during `npm install`.
+Native npm binaries cover macOS x64/arm64, Linux x64/arm64 for glibc and
+Linux x64 for musl. There is no Windows addon; a Windows CLI archive is a separate artifact.
+For custom source builds, use `make build-jacsnpm` from the repository root
+with the documented Node and Rust toolchains.
 
 ### Alpine Linux / musl libc
 
-The default wheels and binaries target glibc. On Alpine or other musl-based systems, build from source with the Rust toolchain, or use a Debian-based container image instead.
+Published 0.16.1 includes a Python musllinux x86_64 wheel and an npm musl
+x86_64 addon; neither has a musl arm64 build. CLI archives are glibc-only; the Python/npm CLI shims
+reject musl even when library APIs work. Match the artifact to architecture
+and libc; see [deployment compatibility](deployment.md).
 
 ## Configuration Issues
 
 ### Config not found
 
-Run `jacs quickstart --name my-agent --domain my-agent.example.com` to auto-create a config, or copy the example:
+Run `jacs-compat quickstart --name my-agent --domain my-agent.example.com` to auto-create a config, or copy the example:
 
 ```bash
 cp jacs.config.example.json jacs.config.json
@@ -33,14 +39,14 @@ cp jacs.config.example.json jacs.config.json
 
 ### Private key decryption failed
 
-Wrong or missing password. Check `JACS_PRIVATE_KEY_PASSWORD`. For CLI, you may also set `JACS_PASSWORD_FILE` to a file that contains only the password, or use `jacs keychain set` to store the password in the OS keychain. Set exactly one explicit source; if both env var and password file are set, CLI fails by design. The OS keychain is only consulted when neither env var nor password file is present.
+Wrong or missing password. Check `JACS_PRIVATE_KEY_PASSWORD`. For `jacs-compat`, you may also set `JACS_PASSWORD_FILE` to a file that contains only the password, or use `jacs-compat keychain set` to store the password in the OS keychain. Set exactly one explicit source; if both env var and password file are set, CLI fails by design. The OS keychain is only consulted when neither env var nor password file is present.
 
 ### Algorithm detection failed
 
 Set `jacs_agent_key_algorithm` in the config, or pass the algorithm explicitly
-to `quickstart(...)` / `create(...)`. User-facing values are `pq2025` and
-`ed25519`; the legacy input alias and canonical Ed25519 wire label are
-`ring-Ed25519`.
+to `quickstart(...)` / `create(...)`. User-facing values are `pq2025`, opt-in
+RFC 10073 `mldsa87-ecdsa-p384-sha512` (current source), and `ed25519`; the
+legacy input alias and canonical Ed25519 wire label are `ring-Ed25519`.
 
 ## Runtime Issues
 
@@ -64,13 +70,13 @@ cd JACS
 
 # Rust core + CLI
 cargo build --release
-cargo install --path jacs --features cli
+cargo install --path jacs-cli --locked
 
 # Python binding
-cd jacspy && maturin develop --release
+make build-jacspy  # from the repository root
 
 # Node.js binding
-cd jacsnpm && npm run build
+make build-jacsnpm
 ```
 
 Requires Rust 1.97+ (install via [rustup](https://rustup.rs/)).

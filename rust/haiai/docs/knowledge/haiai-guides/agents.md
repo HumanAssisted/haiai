@@ -172,6 +172,12 @@ Each SDK pins a published JACS version for CI/release, but supports local path o
 
 `make check-jacs-versions` verifies all SDKs agree on the published JACS version.
 
+## Clean up what you create
+
+- Keep track of what your task creates: worktrees and branches, build outputs and caches (`rust/target/`, `node_modules/`, virtualenvs, Go build output), containers and their volumes, downloads, and scratch or evidence folders. Check free space with `df -h` before heavy builds and again when you finish.
+- When the task's pull request merges or closes, or the task is dropped, remove all of it. First confirm nothing in it is uncommitted, unpushed or still running, and move anything worth keeping into the repo. Then say what you removed and how much space came back.
+- Leave other sessions' and people's worktrees, caches and data alone unless the owner says otherwise. Trim shared caches (kache, the Docker build cache, package caches) only with their own commands, never by deleting their folders.
+
 ## Gotchas
 
 - **Rust tests:** use `make test-rust` (cargo-nextest 0.9.143 plus documentation tests). Native fixtures mutate process-wide environment variables and need a separate process per test.

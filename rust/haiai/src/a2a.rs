@@ -19,6 +19,118 @@ pub const A2A_PROTOCOL_VERSION_04: &str = "0.4.0";
 pub const A2A_PROTOCOL_VERSION_10: &str = "1.0";
 pub const A2A_JACS_EXTENSION_URI: &str = "urn:jacs:provenance-v1";
 
+/// Independent expectations for a trusted, host-pinned `jacs a2a mcp` session.
+/// Only a direct pq2025 root can omit the key ID.
+#[derive(Debug, Clone, Copy)]
+pub struct A2ACardRoute<'a> {
+    pub card_uri: &'a str,
+    pub scope: &'a str,
+    pub algorithm: &'a str,
+    pub jacs_id: &'a str,
+    pub issuer_algorithm: &'a str,
+    pub kid: Option<&'a str>,
+}
+
+/// Publish the exact signed JSON at the pinned URI. The public JWKS conveys
+/// no independent proof of trust, freshness or remote revocation status.
+#[derive(Debug, Clone)]
+pub struct SignedA2ACard {
+    pub card_json: String,
+    pub jwks_json: String,
+}
+
+/// Sign an A2A 1.0 template and verify it locally using one trusted session.
+/// The callback returns the sole text result or fails on any MCP error.
+/// Keep strict JSON intact in both directions, bypassing the legacy card model.
+pub async fn sign_agent_card_v1<F, Fut>(
+    template_json: &str,
+    route: A2ACardRoute<'_>,
+    mut call_tool: F,
+) -> Result<SignedA2ACard>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let pin = |v: &str| !v.is_empty() && v.trim() == v;
+    let direct = route.scope == "direct_root"
+        && route.algorithm == "pq2025"
+        && route.issuer_algorithm == "pq2025";
+    let scoped = route.scope == "local_only"
+        && matches!(route.algorithm, "pq2025" | "es256")
+        && matches!(route.issuer_algorithm, "pq2025" | crate::HYBRID_ALGORITHM)
+        && route.kid.is_some();
+    if !(direct || scoped)
+        || !pin(route.jacs_id)
+        || route.kid.is_some_and(|kid| !pin(kid))
+        || !pin(route.card_uri)
+        || !route.card_uri.starts_with("https://")
+    {
+        return Err(HaiError::Validation {
+            field: "route".into(),
+            message: "invalid A2A card route".into(),
+        });
+    }
+    let card_json = call_tool("jacs_a2a_sign", json!({"card": template_json})).await?;
+    let card: Value = serde_json::from_str(&card_json)?;
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    if !card["signatures"].as_array().is_some_and(|entries| {
+        entries.len() == 1
+            && entries[0].as_object().is_some_and(|s| s.len() == 2)
+            && text(&entries[0]["protected"])
+            && text(&entries[0]["signature"])
+    }) {
+        return Err(HaiError::Provider("invalid JACS A2A signed card".into()));
+    }
+    let verified = call_tool("jacs_a2a_verify", json!({"card": card_json})).await?;
+    let evidence: Value = serde_json::from_str(&verified)?;
+    let jwk = &evidence["jwk"];
+    // Only publish the exact public fields returned by the JACS profile.
+    let fields = jwk.as_object().map_or(0, Map::len);
+    let public = match route.algorithm {
+        "pq2025" => {
+            fields == 5 && jwk["kty"] == "AKP" && jwk["alg"] == "ML-DSA-87" && text(&jwk["pub"])
+        }
+        "es256" => {
+            fields == 7
+                && jwk["kty"] == "EC"
+                && jwk["alg"] == "ES256"
+                && jwk["crv"] == "P-256"
+                && text(&jwk["x"])
+                && text(&jwk["y"])
+        }
+        _ => false,
+    };
+    let extension = &card["capabilities"]["extensions"][0];
+    let (uri, key_field) = if direct {
+        ("urn:jacs:provenance-v1", "jacsRootKid")
+    } else {
+        ("urn:jacs:a2a-scoped-v1", "jacsScopedKid")
+    };
+    if evidence["valid"] != true
+        || extension["uri"] != uri
+        || extension["params"]["jacsId"] != route.jacs_id
+        || extension["params"][key_field] != evidence["kid"]
+        || (scoped && evidence["issuerAlgorithm"] != route.issuer_algorithm)
+        || evidence["cardUri"] != route.card_uri
+        || evidence["scope"] != route.scope
+        || evidence["algorithm"] != route.algorithm
+        || evidence["freshness"] != "unchecked"
+        || !text(&evidence["kid"])
+        || route.kid.is_some_and(|kid| evidence["kid"] != kid)
+        || jwk["kid"] != evidence["kid"]
+        || jwk["use"] != "sig"
+        || !public
+    {
+        return Err(HaiError::Provider(
+            "JACS A2A verification did not match the selected route".into(),
+        ));
+    }
+    Ok(SignedA2ACard {
+        card_json,
+        jwks_json: json!({"keys": [jwk]}).to_string(),
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum A2ATrustPolicy {
@@ -368,6 +480,7 @@ impl<'a, P: JacsProvider> A2AIntegration<'a, P> {
         }
     }
 
+    /// Legacy Ed25519 discovery. Use [`sign_agent_card_v1`] for JACS protocol keys.
     pub fn generate_well_known_documents(
         &self,
         agent_card: &A2AAgentCard,

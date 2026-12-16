@@ -269,3 +269,37 @@ func TestResolvePrivateKeyPasswordFailsOnSymlinkFile(t *testing.T) {
 		t.Fatalf("expected symlink rejection error, got: %v", err)
 	}
 }
+
+func TestCanonicalJacsConfigAfterProvisioning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jacs.config.json")
+	for _, test := range []struct {
+		identity string
+		valid    bool
+	}{
+		{"agent:v1", true}, {"agent:", false}, {":v1", false}, {"agent:v1:other", false},
+	} {
+		data, _ := json.Marshal(map[string]string{
+			"jacs_agent_id_and_version": test.identity,
+			"jacs_agent_key_algorithm":  HybridAlgorithm, "jacs_key_directory": "./keys",
+		})
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(path)
+		if !test.valid {
+			if err == nil {
+				t.Fatalf("accepted invalid identity %q", test.identity)
+			}
+			continue
+		}
+		if err != nil || cfg.JacsID != "agent" || cfg.JacsAgentVersion != "v1" || cfg.JacsKeyDir != filepath.Join(dir, "keys") {
+			t.Fatalf("unexpected canonical config %#v, %v", cfg, err)
+		}
+		t.Setenv(envConfigPath, path)
+		cl, err := NewClient(WithFFIClient(&mockFFIClient{}))
+		if err != nil || cl.JacsID() != "agent" {
+			t.Fatalf("canonical identity was not discovered: %v", err)
+		}
+	}
+}

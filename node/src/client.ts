@@ -68,7 +68,7 @@ import {
   HaiConnectionError,
 } from './errors.js';
 import { signPayload, canonicalJson, getServerKeys } from './signing.js';
-import { loadConfig } from './config.js';
+import { loadConfig, loadConfigWithFormat } from './config.js';
 import { JacsAgent } from '@hai.ai/jacs';
 // SSE/WS helpers retained in sse.ts and ws.ts for cleanup in Task 012.
 // Streaming now uses FFI handles (connectSse/connectWs).
@@ -90,6 +90,8 @@ import { FFIClientAdapter } from './ffi-client.js';
 
 /** Default HAI API base URL. Override with the `url` option or `HAI_URL` env var. */
 export const DEFAULT_BASE_URL = 'https://hai.ai';
+/** Opt-in JACS identity requiring both ML-DSA-87 and ECDSA P-384 (RFC 10073). */
+export const HYBRID_ALGORITHM = 'mldsa87-ecdsa-p384-sha512';
 
 type OpaqueTransportState = {
   close: (handle: number) => Promise<void>;
@@ -103,7 +105,16 @@ export class HaiClient {
   private config!: AgentConfig;
   private configPath: string | null = null;
   /** JACS native agent for local cryptographic operations (signing, verification). */
-  private agent!: JacsAgent;
+  private localAgent!: JacsAgent;
+  private localReady = true;
+  private get agent(): JacsAgent {
+    if (!this.localReady) {
+      throw new AuthenticationError('Local JACS identity is unavailable after rotation. Reopen the client from its saved config.');
+    }
+    return this.localAgent;
+  }
+  private canonicalConfig = false;
+  private loadedFromConfig = false;
   /** FFI adapter that delegates all HTTP calls to the Rust binding-core. Lazily initialized. */
   private _ffi: FFIClientAdapter | null = null;
   private baseUrl: string;
@@ -214,7 +225,9 @@ export class HaiClient {
    */
   static async create(options?: HaiClientOptions): Promise<HaiClient> {
     const client = new HaiClient(options);
-    client.config = await loadConfig(options?.configPath);
+    const loaded = await loadConfigWithFormat(options?.configPath);
+    client.config = loaded.config;
+    client.canonicalConfig = loaded.canonical;
 
     const configPath = options?.configPath
       ?? process.env.JACS_CONFIG_PATH
@@ -222,22 +235,21 @@ export class HaiClient {
     const { resolve } = await import('node:path');
     const resolvedConfigPath = resolve(configPath);
 
-    client.agent = new JacsAgent();
+    client.localAgent = new JacsAgent();
     if (options?.password != null) {
       client.agent.setPrivateKeyPassword(options.password);
     }
     await client.agent.load(resolvedConfigPath);
     client.configPath = resolvedConfigPath;
+    client.loadedFromConfig = true;
 
     return client;
   }
 
   /**
-   * Create a HaiClient directly from a JACS ID and PEM-encoded private key.
-   * Useful for testing or programmatic setup without config files.
-   *
-   * Creates a temporary JACS-shaped workspace for compatibility with
-   * config-based flows.
+   * Create a temporary test workspace. Signing uses an ephemeral JACS key,
+   * independent of the supplied PEM. Load a JACS config for a registered
+   * identity, including hybrid identities.
    */
   static async fromCredentials(
     jacsId: string,
@@ -248,15 +260,17 @@ export class HaiClient {
       algorithm?: 'ring-Ed25519' | 'pq2025';
     },
   ): Promise<HaiClient> {
+    // Enforce the TypeScript restriction for JavaScript callers before
+    // writing any credentials or generating an unrelated signing key.
+    const algorithm = options?.algorithm === undefined ? 'ring-Ed25519' : options.algorithm;
+    if (algorithm !== 'ring-Ed25519' && algorithm !== 'pq2025') {
+      throw new HaiError('fromCredentials does not support this algorithm. Load a JACS config for a hybrid identity.');
+    }
     const { mkdir, mkdtemp, writeFile } = await import('node:fs/promises');
     const { join } = await import('node:path');
     const { tmpdir } = await import('node:os');
 
     const client = new HaiClient(options);
-
-    // Determine algorithm from explicit option or default to Ed25519.
-    // No node:crypto key parsing is used -- all signing delegates to JACS via FFI.
-    const algorithm = options?.algorithm ?? 'ring-Ed25519';
 
     // Use a JACS ephemeral agent for signing. The ephemeral agent generates
     // its own key pair in memory -- the user-provided privateKeyPem is stored
@@ -293,7 +307,7 @@ export class HaiClient {
 
     // Create an ephemeral JACS agent for signing -- this generates a key pair
     // in memory and can sign immediately without loading from disk.
-    client.agent = new JacsAgent();
+    client.localAgent = new JacsAgent();
     client.agent.ephemeralSync(algorithm);
 
     // Write the ephemeral agent's public key so exportKeys() works.
@@ -467,8 +481,8 @@ export class HaiClient {
   /**
    * Register this agent with HAI.
    *
-   * Generates a JACS agent document with the agent's public key and
-   * POSTs to the registration endpoint.
+   * Uses the signed document and public key of the loaded JACS identity
+   * unless a signed agent document is supplied explicitly.
    */
   async register(options?: {
     isMediator?: boolean;
@@ -487,6 +501,19 @@ export class HaiClient {
     if (options?.domain) registerOptions.domain = options.domain;
     if (options?.agentJson) registerOptions.agent_json = options.agentJson;
     if (options?.publicKeyPem) registerOptions.public_key_pem = options.publicKeyPem;
+    if (options?.agentJson === undefined && this.canonicalConfig) {
+      const signed = this.agent.exportAgent();
+      const doc = JSON.parse(signed);
+      if (doc.jacsId !== this.jacsId || doc.jacsVersion !== this.config.jacsAgentVersion) {
+        throw new AuthenticationError('Loaded JACS identity differs from the registration config.');
+      }
+      const publicKey = this.agent.getPublicKeyPem();
+      if (options?.publicKeyPem !== undefined && options.publicKeyPem.trim() !== publicKey.trim()) {
+        throw new AuthenticationError('Registration public key differs from the loaded JACS key.');
+      }
+      registerOptions.agent_json = signed;
+      registerOptions.public_key_pem = publicKey;
+    }
 
     const data = await this.ffi.register(registerOptions);
 
@@ -522,17 +549,25 @@ export class HaiClient {
   async rotateKeys(options?: RotateKeysOptions): Promise<RotationResult> {
     const rotateOptions: Record<string, unknown> = {};
     if (options?.registerWithHai != null) rotateOptions.register_with_hai = options.registerWithHai;
+    if (options?.algorithm !== undefined) rotateOptions.algorithm = options.algorithm;
     if (options?.haiUrl) rotateOptions.hai_url = options.haiUrl;
 
     const data = await this.ffi.rotateKeys(rotateOptions);
 
-    // Update in-memory config with new version
     const newVersion = (data.new_version as string) || '';
     if (newVersion) {
-      this.config = {
-        ...this.config,
-        jacsAgentVersion: newVersion,
-      };
+      if (this.loadedFromConfig && this.configPath) {
+        // Rotation has committed. Keep local exports unavailable if the key
+        // cannot be reloaded or no longer matches the returned identity.
+        this.localReady = false;
+        await this.localAgent.load(this.configPath);
+        const doc = JSON.parse(this.localAgent.exportAgent());
+        if (doc.jacsVersion !== newVersion || (this.config.jacsId && doc.jacsId !== this.config.jacsId)) {
+          throw new AuthenticationError('Reloaded JACS identity differs from the rotation result.');
+        }
+        this.localReady = true;
+      }
+      this.config = { ...this.config, jacsAgentVersion: newVersion };
     }
 
     return {
@@ -939,45 +974,9 @@ export class HaiClient {
   // Utility: export keys (local, no HTTP)
   // ---------------------------------------------------------------------------
 
-  /**
-   * Export the agent's public key.
-   * Reads the public key from the JACS key directory.
-   * Returns { publicKeyPem }.
-   */
+  /** Export JACS's canonical public key PEM, including composite SPKI. */
   exportKeys(): { publicKeyPem: string; privateKeyPem?: string } {
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const keyDir = this.config.jacsKeyDir;
-
-    const candidates = [
-      path.join(keyDir, 'agent_public_key.pem'),
-      path.join(keyDir, `${this.config.jacsAgentName}.public.pem`),
-      path.join(keyDir, 'public_key.pem'),
-      path.join(keyDir, 'jacs.public.pem'),
-    ];
-
-    for (const candidate of candidates) {
-      try {
-        const content = fs.readFileSync(candidate);
-        const raw = content as Buffer;
-        const text = raw.toString('utf-8').trim();
-        let publicKeyPem: string;
-        if (text.includes('BEGIN PUBLIC KEY')) {
-          publicKeyPem = text;
-        } else {
-          const base64 = raw.toString('base64');
-          const lines = base64.match(/.{1,64}/g) ?? [];
-          publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${lines.join('\n')}\n-----END PUBLIC KEY-----`;
-        }
-        return { publicKeyPem };
-      } catch {
-        // try next
-      }
-    }
-
-    throw new AuthenticationError(
-      `No public key found. Searched: ${candidates.join(', ')}`,
-    );
+    return { publicKeyPem: this.agent.getPublicKeyPem() };
   }
 
   // ---------------------------------------------------------------------------
@@ -2351,7 +2350,7 @@ function resolveRegisterNewAgentOptions(
   const payload: Record<string, unknown> = {
     agent_name: agentName,
     password,
-    algorithm: opts.algorithm ?? 'pq2025',
+    algorithm: opts.algorithm === undefined ? 'pq2025' : opts.algorithm,
     owner_email: opts.ownerEmail,
     base_url: opts.baseUrl,
     key_directory: keyDir,

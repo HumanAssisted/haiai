@@ -5,6 +5,9 @@ use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+/// Opt-in JACS identity requiring both ML-DSA-87 and ECDSA P-384 (RFC 10073).
+pub const HYBRID_ALGORITHM: &str = "mldsa87-ecdsa-p384-sha512";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloResult {
     #[serde(default)]
@@ -27,6 +30,7 @@ pub struct HelloResult {
 pub struct CreateAgentOptions {
     pub name: String,
     pub password: String,
+    /// Defaults to `pq2025`. Set [`HYBRID_ALGORITHM`] for a composite identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
