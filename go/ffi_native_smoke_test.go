@@ -237,16 +237,41 @@ func TestNativeSmokeSaveMemoryLocalPath(t *testing.T) {
 // TestNativeSmokeHybridRegistration enrolls a local-only hybrid identity
 // through the same Go client and native HTTP path as an existing agent.
 func TestNativeSmokeHybridRegistration(t *testing.T) {
-	cli, ok := locateHaiaiCLI()
+	cli, ok := locateBuiltHaiaiCLI()
 	if !ok {
 		t.Skip("haiai CLI unavailable")
 	}
 	// JACS rejects symlink parents. On macOS the temp root may be /var.
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+	tmp, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(tmp)
 	if err != nil {
 		t.Fatalf("resolve private smoke directory: %v", err)
 	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cli, err = filepath.Abs(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
 	configPath := filepath.Join(dir, "jacs.config.json")
+	// A developer's signing settings must not select their keys or storage.
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "JACS_") || name == "HAI_API_KEY" {
+			t.Setenv(name, "")
+			if err := os.Unsetenv(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Setenv("JACS_KEYCHAIN_ENABLED", "false")
+	t.Setenv("JACS_KEYCHAIN_BACKEND", "disabled")
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost,::1")
+	t.Setenv("no_proxy", "127.0.0.1,localhost,::1")
 	t.Setenv("JACS_DEFAULT_STORAGE", "fs")
 	t.Setenv("JACS_PRIVATE_KEY_PASSWORD", "go-only-offline-smoke")
 	cmd := exec.Command(cli, "init", "--quiet", "--name", "offline-smoke",
@@ -262,40 +287,44 @@ func TestNativeSmokeHybridRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	submitted := make(chan map[string]string, 1)
+	type registration struct {
+		AgentJSON string `json:"agent_json"`
+		PublicKey string `json:"public_key"`
+	}
+	var mu sync.Mutex
+	var submitted []registration
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]string
+		var body registration
 		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/agents/register" ||
-			json.NewDecoder(r.Body).Decode(&body) != nil {
+			r.Header.Get("Authorization") != "" || json.NewDecoder(r.Body).Decode(&body) != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		submitted <- body
+		mu.Lock()
+		submitted = append(submitted, body)
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"agent_id": "accepted", "jacs_id": cfg.JacsID})
 	}))
 	defer server.Close()
-	nativeConfig, _ := json.Marshal(map[string]string{
-		"base_url": server.URL, "jacs_config_path": configPath, "jacs_id": cfg.JacsID,
-	})
-	native, err := ffi.NewClient(string(nativeConfig))
+	client, err := haiai.NewClient(haiai.WithEndpoint(server.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer native.Close()
-	client, err := haiai.NewClient(haiai.WithFFIClient(native), haiai.WithEndpoint(server.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pem, err := client.PublicKeyPEM()
+	signed, pem, err := client.ExportRegistrationIdentity()
 	if err != nil || !strings.HasPrefix(pem, "-----BEGIN PUBLIC KEY-----") {
 		t.Fatal("missing public PEM")
 	}
 	result, err := client.Register(context.Background(), haiai.RegisterOptions{})
-	if err != nil || result.AgentID != "accepted" {
+	if err != nil || result == nil || result.AgentID != "accepted" {
 		t.Fatalf("hybrid registration failed: %v", err)
 	}
-	body := <-submitted
+	mu.Lock()
+	defer mu.Unlock()
+	if len(submitted) != 1 || client.JacsID() != cfg.JacsID {
+		t.Fatal("expected one registration for the configured agent")
+	}
+	body := submitted[0]
 	var doc struct {
 		ID        string `json:"jacsId"`
 		Version   string `json:"jacsVersion"`
@@ -303,10 +332,10 @@ func TestNativeSmokeHybridRegistration(t *testing.T) {
 			Algorithm string `json:"signingAlgorithm"`
 		} `json:"jacsSignature"`
 	}
-	if json.Unmarshal([]byte(body["agent_json"]), &doc) != nil ||
+	if body.AgentJSON != signed || json.Unmarshal([]byte(body.AgentJSON), &doc) != nil ||
 		doc.ID != cfg.JacsID || doc.Version != cfg.JacsAgentVersion ||
 		doc.Signature.Algorithm != haiai.HybridAlgorithm ||
-		body["public_key"] != base64.StdEncoding.EncodeToString([]byte(pem)) {
+		body.PublicKey != base64.StdEncoding.EncodeToString([]byte(pem)) {
 		t.Fatal("registration did not preserve the signed hybrid identity and public key")
 	}
 }
@@ -356,9 +385,9 @@ func TestNativeSmokeRequestAuthHeader(t *testing.T) {
 	}
 }
 
-func locateHaiaiCLI() (string, bool) {
-	if explicit := os.Getenv("HAIAI_CLI"); explicit != "" && isExecutable(explicit) {
-		return explicit, true
+func locateBuiltHaiaiCLI() (string, bool) {
+	if explicit := os.Getenv("HAIAI_CLI"); explicit != "" {
+		return explicit, isExecutable(explicit)
 	}
 	if _, file, _, ok := runtime.Caller(0); ok {
 		if cli, ok := walkForHaiaiCLI(filepath.Dir(file)); ok {
@@ -369,6 +398,13 @@ func locateHaiaiCLI() (string, bool) {
 		if cli, ok := walkForHaiaiCLI(wd); ok {
 			return cli, true
 		}
+	}
+	return "", false
+}
+
+func locateHaiaiCLI() (string, bool) {
+	if cli, ok := locateBuiltHaiaiCLI(); ok {
+		return cli, true
 	}
 	if cli, err := exec.LookPath("haiai"); err == nil {
 		return cli, true

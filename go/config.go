@@ -31,47 +31,64 @@ func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// A dangling link is a broken choice of identity, not an absent one.
+			if _, linkErr := os.Lstat(path); !os.IsNotExist(linkErr) {
+				return nil, wrapError(ErrConfigInvalid, err, "broken config path: %s", path)
+			}
 			return nil, newError(ErrConfigNotFound, "config file not found: %s", path)
 		}
 		return nil, wrapError(ErrConfigInvalid, err, "failed to read config: %s", path)
 	}
 
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	// RawMessage distinguishes a missing canonical field from an explicit
+	// null. Only configs without any canonical fields use the legacy format.
+	var record struct {
+		Config
+		DocType  json.RawMessage `json:"jacsType"`
+		Identity json.RawMessage `json:"jacs_agent_id_and_version"`
+		KeyDir   json.RawMessage `json:"jacs_key_directory"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, wrapError(ErrConfigInvalid, err, "failed to parse config: %s", path)
 	}
+	cfg := record.Config
+	if record.DocType == nil && record.Identity == nil && record.KeyDir == nil {
+		return &cfg, nil
+	}
 
-	// JACS writes one signed identity reference in its canonical config.
-	// Never combine that ID with a legacy version or key location.
-	var canonical struct {
-		DocType  string  `json:"jacsType"`
-		Identity *string `json:"jacs_agent_id_and_version"`
-		KeyDir   *string `json:"jacs_key_directory"`
+	// A signed config's own jacsId and jacsVersion identify the document.
+	// Only jacs_agent_id_and_version identifies the signer.
+	var docType, identity, keyDir string
+	if record.DocType != nil && (json.Unmarshal(record.DocType, &docType) != nil || docType != "config") {
+		return nil, newError(ErrConfigInvalid, "expected a JACS config document")
 	}
-	if err := json.Unmarshal(data, &canonical); err != nil {
-		return nil, wrapError(ErrConfigInvalid, err, "invalid JACS config: %s", path)
+	if json.Unmarshal(record.Identity, &identity) != nil || json.Unmarshal(record.KeyDir, &keyDir) != nil ||
+		strings.TrimSpace(keyDir) == "" {
+		return nil, newError(ErrConfigInvalid, "missing canonical JACS identity or key directory")
 	}
-	// A signed config has its own jacsId and jacsVersion. Its agent is
-	// identified only by jacs_agent_id_and_version.
-	isConfigDocument := canonical.DocType == "config"
-	if canonical.Identity == nil && (isConfigDocument || canonical.KeyDir != nil) {
-		return nil, newError(ErrConfigInvalid, "missing canonical JACS identity")
+	id, version, ok := strings.Cut(identity, ":")
+	if !ok || strings.Contains(version, ":") || id == "" || version == "" ||
+		strings.TrimSpace(id) != id || strings.TrimSpace(version) != version ||
+		(docType == "" && cfg.JacsID != "" && cfg.JacsID != id) ||
+		(cfg.JacsAgentVersion != "" && cfg.JacsAgentVersion != version) {
+		return nil, newError(ErrConfigInvalid, "invalid or conflicting canonical JACS identity")
 	}
-	if canonical.Identity != nil {
-		id, version, ok := strings.Cut(*canonical.Identity, ":")
-		if !ok || strings.Contains(version, ":") || id == "" || version == "" ||
-			strings.TrimSpace(id) != id || strings.TrimSpace(version) != version ||
-			canonical.KeyDir == nil || strings.TrimSpace(*canonical.KeyDir) == "" ||
-			(canonical.DocType != "" && !isConfigDocument) ||
-			(!isConfigDocument && cfg.JacsID != "" && cfg.JacsID != id) {
-			return nil, newError(ErrConfigInvalid, "invalid or conflicting canonical JACS identity")
+
+	// Resolve once, even if the config path itself is relative.
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, wrapError(ErrConfigInvalid, err, "failed to resolve config path")
+	}
+	resolve := func(dir string) string {
+		if filepath.IsAbs(dir) {
+			return filepath.Clean(dir)
 		}
-		cfg.JacsID, cfg.JacsAgentVersion = id, version
-		cfg.JacsKeyDir = *canonical.KeyDir
-		if !filepath.IsAbs(cfg.JacsKeyDir) {
-			cfg.JacsKeyDir = filepath.Join(filepath.Dir(path), cfg.JacsKeyDir)
-		}
+		return filepath.Join(filepath.Dir(absolutePath), dir)
 	}
+	if cfg.JacsKeyDir != "" && resolve(cfg.JacsKeyDir) != resolve(keyDir) {
+		return nil, newError(ErrConfigInvalid, "conflicting JACS key directories")
+	}
+	cfg.JacsID, cfg.JacsAgentVersion, cfg.JacsKeyDir = id, version, resolve(keyDir)
 	return &cfg, nil
 }
 
@@ -111,8 +128,12 @@ func discoverConfigWithPath() (*Config, string, error) {
 	home, err := os.UserHomeDir()
 	if err == nil {
 		homePath := filepath.Join(home, ".jacs", "jacs.config.json")
-		if cfg, err := LoadConfig(homePath); err == nil {
+		cfg, err := LoadConfig(homePath)
+		if err == nil {
 			return cfg, absPathOrOriginal(homePath), nil
+		}
+		if e, ok := err.(*Error); !ok || e.Kind != ErrConfigNotFound {
+			return nil, "", err
 		}
 	}
 
