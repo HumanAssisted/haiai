@@ -1357,7 +1357,10 @@ impl<P: JacsProvider> RemoteJacsProvider<P> {
                 .key_dir
                 .path()
                 .join(format!("{agent_id}.public.pem"));
-            if let Err(e) = std::fs::write(&pem_path, pem.as_bytes()) {
+            // The inline resolver expects raw Ed25519 under PEM armor and
+            // RFC 10073 SPKI for composites. Derive both from the checked key.
+            let canonical_pem = crate::key_format::normalize_public_key_pem(&raw);
+            if let Err(e) = std::fs::write(&pem_path, canonical_pem.as_bytes()) {
                 tracing::warn!(
                     operation = "remote_verify_key_dir",
                     error = %e,
@@ -3361,6 +3364,17 @@ mod verify_tests {
         let remote = RemoteJacsProvider::from_inner(local, Some(server.base_url())).unwrap();
         assert_eq!(remote.export_registration_identity().unwrap(), snapshot);
         assert!(remote.verify_document(&signed).unwrap().valid);
+        let file = remote
+            .verifier()
+            .unwrap()
+            .key_dir
+            .path()
+            .join(format!("{id}.public.pem"));
+        let media_key = std::fs::read_to_string(file).unwrap();
+        assert_eq!(
+            raw_key(&media_key),
+            crate::key_format::extract_public_key_bytes(&pem).unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

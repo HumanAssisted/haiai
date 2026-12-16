@@ -133,6 +133,10 @@ def test_register_new_agent_writes_private_key_with_0600(
         ("JACS_AGENT_PRIVATE_KEY_FILENAME", "old.private"),
         ("JACS_AGENT_PUBLIC_KEY_FILENAME", "old.public"),
         ("JACS_DEFAULT_STORAGE", "invalid"),
+        ("JACS_AGENT_DOMAIN", "other.example.test"),
+        ("JACS_DNS_REQUIRED", "TrUe"),
+        ("JACS_DNS_STRICT", "1"),
+        ("JACS_DNS_VALIDATE", "true"),
     ],
 )
 def test_bootstrap_rejects_stale_overrides_before_registration(
@@ -153,6 +157,7 @@ def test_bootstrap_rejects_stale_overrides_before_registration(
             algorithm=HYBRID_ALGORITHM,
             config_path=str(path),
             key_dir=str(tmp_path / "new" / "keys"),
+            domain="new.example.test" if name == "JACS_DNS_VALIDATE" else None,
             registration_key="one-use-test-key",
             quiet=True,
         )
@@ -160,6 +165,40 @@ def test_bootstrap_rejects_stale_overrides_before_registration(
     assert not path.exists()
     assert config.get_agent() is previous
     assert os.environ[name] == value
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_bootstrap_respects_effective_domain(tmp_path, monkeypatch, existing):
+    from haiai.errors import HaiAuthError
+
+    path = tmp_path / "jacs.config.json"
+    if existing:
+        path.write_text(json.dumps({"jacs_agent_domain": "saved.example.test"}))
+    requested = "new.example.test"
+    expected = "saved.example.test" if existing else requested
+    captured = {}
+    monkeypatch.setattr("haiai.client.FFIAdapter", _make_mock_ffi_adapter(captured))
+    monkeypatch.setenv("JACS_DNS_VALIDATE", "0")
+    monkeypatch.setenv("JACS_DNS_REQUIRED", "false")
+    monkeypatch.setenv("JACS_DNS_STRICT", "")
+
+    def bootstrap():
+        return register_new_agent(
+            "agent",
+            "owner@example.test",
+            config_path=str(path),
+            key_dir=str(tmp_path / "keys"),
+            domain=requested,
+            quiet=True,
+        )
+
+    monkeypatch.setenv("JACS_AGENT_DOMAIN", "other.example.test")
+    with pytest.raises(HaiAuthError, match="JACS_AGENT_DOMAIN"):
+        bootstrap()
+    assert not captured
+    monkeypatch.setenv("JACS_AGENT_DOMAIN", expected)
+    bootstrap()
+    assert captured["options"]["domain"] == requested
 
 
 @pytest.mark.parametrize(
@@ -180,6 +219,8 @@ def test_bootstrap_accepts_compatible_overrides(
     monkeypatch.setenv("JACS_KEY_DIRECTORY", "./keys")
     monkeypatch.setenv("JACS_DATA_DIRECTORY", "./data")
     monkeypatch.setenv("JACS_DEFAULT_STORAGE", "remote")
+    # Optional validation has no work to do without a domain.
+    monkeypatch.setenv("JACS_DNS_VALIDATE", "1")
     monkeypatch.setenv("JACS_AGENT_PRIVATE_KEY_FILENAME", "jacs.private.pem.enc")
     monkeypatch.setenv("JACS_AGENT_PUBLIC_KEY_FILENAME", "jacs.public.pem")
     register_new_agent(

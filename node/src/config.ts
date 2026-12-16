@@ -21,6 +21,7 @@ type IdentitySettings = {
   jacs_data_directory?: string;
   jacs_default_storage?: string;
   jacs_agent_id_and_version?: string;
+  jacs_agent_domain?: string;
 };
 
 /** Check before key creation or rotation can consume a registration token or
@@ -30,6 +31,7 @@ function checkIdentityOverrides(configPath: string, settings: IdentitySettings):
     // A new identity or version cannot be pinned in advance.
     JACS_AGENT_ID_AND_VERSION: undefined,
     JACS_AGENT_KEY_ALGORITHM: signedAlgorithm(settings.jacs_agent_key_algorithm),
+    JACS_AGENT_DOMAIN: settings.jacs_agent_domain,
     JACS_AGENT_PRIVATE_KEY_FILENAME: settings.jacs_agent_private_key_filename ?? 'jacs.private.pem.enc',
     JACS_AGENT_PUBLIC_KEY_FILENAME: settings.jacs_agent_public_key_filename ?? 'jacs.public.pem',
     JACS_KEY_DIRECTORY: settings.jacs_key_directory,
@@ -46,7 +48,17 @@ function checkIdentityOverrides(configPath: string, settings: IdentitySettings):
     if (key === 'JACS_DEFAULT_STORAGE' && signerStorage(override) === signerStorage(value)) continue;
     if ((key === 'JACS_KEY_DIRECTORY' || key === 'JACS_DATA_DIRECTORY') && value
       && resolve(configDir, override) === resolve(configDir, value)) continue;
-    throw new AuthenticationError(`Conflicting ${key} would prevent loading the new JACS identity. Unset it before continuing.`);
+    throw new AuthenticationError(`Conflicting ${key} would prevent loading the new JACS identity. Check the identity configuration before continuing.`);
+  }
+
+  // Match JACS Config::env_opt_bool exactly. Strict and required demand a
+  // published key even if no domain exists. Optional validation can reject
+  // the old TXT record, but has no effect without a domain.
+  for (const key of ['JACS_DNS_STRICT', 'JACS_DNS_REQUIRED', 'JACS_DNS_VALIDATE']) {
+    const value = process.env[key];
+    if (value !== '1' && value?.toLowerCase() !== 'true') continue;
+    if (key === 'JACS_DNS_VALIDATE' && settings.jacs_agent_domain == null) continue;
+    throw new AuthenticationError(`${key} can prevent loading a new key before DNS publication. Check your DNS policy before continuing.`);
   }
 }
 
@@ -61,7 +73,7 @@ async function identitySettings(configPath: string, allowMissing: boolean): Prom
 }
 
 export async function checkBootstrapConfig(
-  configPath: string, algorithm: string, keyDir: string, dataDir: string,
+  configPath: string, algorithm: string, keyDir: string, dataDir: string, domain?: string,
 ): Promise<void> {
   // JACS retains directories and filenames from an existing config even
   // when the request specifies different defaults for a new workspace.
@@ -70,19 +82,25 @@ export async function checkBootstrapConfig(
     jacs_key_directory: keyDir,
     jacs_data_directory: dataDir,
     ...existing,
+    jacs_agent_domain: existing.jacs_agent_domain ?? (domain || undefined),
     jacs_agent_key_algorithm: algorithm,
   });
 }
 
 export async function checkRotationConfig(
-  configPath: string, canonical: boolean, id: string, version: string, algorithm?: string,
+  configPath: string, canonical: boolean, id: string, version: string, algorithm?: string, signedDomain?: string,
 ): Promise<string | undefined> {
   const settings = await identitySettings(configPath, false);
   if (canonical && settings.jacs_agent_id_and_version !== `${id}:${version}`) {
     throw new AuthenticationError('Saved JACS identity changed. Reopen the client before rotating.');
   }
   const target = signedAlgorithm(algorithm ?? settings.jacs_agent_key_algorithm);
-  checkIdentityOverrides(configPath, { ...settings, jacs_agent_key_algorithm: target });
+  checkIdentityOverrides(configPath, {
+    ...settings,
+    // The signed agent document takes precedence over the config during self-verification.
+    jacs_agent_domain: signedDomain ?? settings.jacs_agent_domain,
+    jacs_agent_key_algorithm: target,
+  });
   return target;
 }
 

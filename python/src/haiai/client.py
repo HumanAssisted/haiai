@@ -2772,7 +2772,11 @@ def register_new_agent(
     kd = Path(key_dir).expanduser() if key_dir else (Path.home() / ".jacs" / "keys")
     data_dir = kd.parent / "data"
     _client_shared.validate_identity_reload(
-        Path(config_path).resolve(), algorithm, key_dir=kd, data_dir=data_dir
+        Path(config_path).resolve(),
+        algorithm,
+        key_dir=kd,
+        data_dir=data_dir,
+        domain=domain,
     )
 
     # Build FFI options -- Rust handles keygen, doc creation, signing, and HTTP

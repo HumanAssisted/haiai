@@ -1167,6 +1167,13 @@
       "returns": "string (JSON)"
     },
     {
+      "name": "export_registration_identity",
+      "category": "sync",
+      "group": "jacs_delegation",
+      "returns": "string (JSON)",
+      "notes": "The signed agent document and public PEM come from the same loaded signer."
+    },
+    {
       "name": "export_agent_json",
       "category": "sync",
       "group": "jacs_delegation",
@@ -1219,10 +1226,10 @@
     "async_methods": 92,
     "streaming_methods": 6,
     "callback_methods": 2,
-    "sync_methods": 13,
+    "sync_methods": 14,
     "mutating_methods": 2,
     "excluded_methods": 5,
-    "total_public_methods": 120,
-    "binding_core_scope": "92 async + 6 streaming + 2 callback + 13 sync + 2 mutating = 115 methods"
+    "total_public_methods": 121,
+    "binding_core_scope": "92 async + 6 streaming + 2 callback + 14 sync + 2 mutating = 116 methods"
   }
 }

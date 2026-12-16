@@ -577,7 +577,8 @@ export class HaiClient {
       }
       previous = { jacsId: active.jacsId, jacsVersion: active.jacsVersion };
       target = await checkRotationConfig(this.configPath, this.canonicalConfig,
-        previous.jacsId, previous.jacsVersion, options?.algorithm);
+        previous.jacsId, previous.jacsVersion, options?.algorithm,
+        typeof active.jacsAgentDomain === 'string' ? active.jacsAgentDomain : undefined);
     }
 
     const data = await this.ffi.rotateKeys(rotateOptions);
@@ -2380,7 +2381,7 @@ async function resolveRegisterNewAgentOptions(
   const configPath = nodePath.resolve(opts.configPath ?? './jacs.config.json');
 
   const algorithm = opts.algorithm === undefined ? 'pq2025' : opts.algorithm;
-  await checkBootstrapConfig(configPath, algorithm, keyDir, dataDir);
+  await checkBootstrapConfig(configPath, algorithm, keyDir, dataDir, opts.domain);
 
   const password = opts.password ?? process.env.JACS_PRIVATE_KEY_PASSWORD;
   if (!password) {

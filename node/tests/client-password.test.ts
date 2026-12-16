@@ -97,7 +97,8 @@ describe('HaiClient.create password option', () => {
       JACS_AGENT_ID_AND_VERSION: 'fixture:v1', JACS_AGENT_KEY_ALGORITHM: 'pq2025',
       JACS_KEY_DIRECTORY: 'other', JACS_DATA_DIRECTORY: 'other',
       JACS_AGENT_PRIVATE_KEY_FILENAME: 'other', JACS_AGENT_PUBLIC_KEY_FILENAME: 'other',
-      JACS_DEFAULT_STORAGE: 'other',
+      JACS_DEFAULT_STORAGE: 'other', JACS_AGENT_DOMAIN: 'other.example',
+      JACS_DNS_REQUIRED: '1', JACS_DNS_STRICT: 'TrUe',
     })) {
       vi.stubEnv(key, value);
       await expect(client.rotateKeys({ algorithm: HYBRID_ALGORITHM })).rejects.toThrow(key);
@@ -112,6 +113,50 @@ describe('HaiClient.create password option', () => {
     expect(register).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
     expect(client.exportKeys().publicKeyPem).toBe('loaded JACS public key');
+  });
+
+  it('preflights DNS using the effective domain without blocking domainless optional validation', async () => {
+    const { HaiClient, registerNewAgent } = await import('../src/client.js');
+    const { FFIClientAdapter } = await import('../src/ffi-client.js');
+    const { JacsAgent } = await import('@hai.ai/jacs');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    const client = await HaiClient.create({ configPath });
+    const rotateKeys = vi.fn(async () => { throw new Error('native rotation reached'); });
+    const register = vi.fn(async () => ({ agent_id: 'registered' }));
+    const ffi = createMockFFI({ rotateKeys, registerNewAgent: register });
+    const create = vi.spyOn(FFIClientAdapter, 'create').mockResolvedValue(ffi);
+    client._setFFIAdapter(ffi);
+    const options = { configPath, ownerEmail: 'owner@example.test', quiet: true, password: 'synthetic-password' };
+    vi.stubEnv('JACS_DNS_STRICT', 'false');
+    vi.stubEnv('JACS_DNS_REQUIRED', '0');
+    vi.stubEnv('JACS_DNS_VALIDATE', 'TrUe');
+    const withDomain = { ...options, domain: 'requested.example' };
+    await expect(registerNewAgent('new', withDomain)).rejects.toThrow('JACS_DNS_VALIDATE');
+    await expect(client.registerNewAgent('new', withDomain)).rejects.toThrow('JACS_DNS_VALIDATE');
+    expect(create).not.toHaveBeenCalled();
+    expect(register).not.toHaveBeenCalled();
+    await client.registerNewAgent('new', options);
+    await expect(client.rotateKeys()).rejects.toThrow('native rotation reached');
+
+    await writeFile(configPath, JSON.stringify({ jacs_agent_domain: 'retained.example' }));
+    await expect(client.rotateKeys()).rejects.toThrow('JACS_DNS_VALIDATE');
+    await expect(client.registerNewAgent('new', options)).rejects.toThrow('JACS_DNS_VALIDATE');
+    vi.stubEnv('JACS_DNS_VALIDATE', 'false');
+    vi.stubEnv('JACS_AGENT_DOMAIN', 'requested.example');
+    await expect(client.registerNewAgent('new', withDomain)).rejects.toThrow('JACS_AGENT_DOMAIN');
+    vi.stubEnv('JACS_AGENT_DOMAIN', 'retained.example');
+    await client.registerNewAgent('new', withDomain);
+    expect(register).toHaveBeenCalledTimes(2);
+
+    vi.spyOn(JacsAgent.prototype, 'exportAgent').mockReturnValue(JSON.stringify({
+      jacsId: 'fixture', jacsVersion: 'v1', jacsAgentDomain: 'signed.example',
+    }));
+    await expect(client.rotateKeys()).rejects.toThrow('JACS_AGENT_DOMAIN');
+    vi.stubEnv('JACS_AGENT_DOMAIN', 'signed.example');
+    await expect(client.rotateKeys()).rejects.toThrow('native rotation reached');
+    vi.stubEnv('JACS_DNS_VALIDATE', '1');
+    await expect(client.rotateKeys()).rejects.toThrow('JACS_DNS_VALIDATE');
+    expect(rotateKeys).toHaveBeenCalledTimes(2);
   });
 
   it('accepts equivalent filesystem paths and remote document storage at bootstrap', async () => {

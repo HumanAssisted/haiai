@@ -127,6 +127,7 @@ def rotation_context(loaded_config, tmp_path, monkeypatch):
     config_path = tmp_path / "canonical.config.json"
     monkeypatch.setattr(config_mod, "_loaded_config_path", config_path)
     native_agent = Mock()
+    native_agent.export_agent.return_value = "{}"
     native_agent.rotate_keys.side_effect = AssertionError(
         "rotation belongs to the HAI FFI client"
     )
@@ -288,6 +289,9 @@ class TestRotateKeysRegistersWithHai:
             ("JACS_AGENT_ID_AND_VERSION", "old-id:old-version"),
             ("JACS_AGENT_KEY_ALGORITHM", "pq2025"),
             ("JACS_KEY_DIRECTORY", "other-keys"),
+            ("JACS_AGENT_DOMAIN", "other.example.test"),
+            ("JACS_DNS_REQUIRED", "1"),
+            ("JACS_DNS_STRICT", "True"),
         ],
     )
     @pytest.mark.asyncio
@@ -311,6 +315,27 @@ class TestRotateKeysRegistersWithHai:
         reload.assert_not_called()
         assert config.get_config() is cfg
         assert os.environ[name] == value
+
+    @pytest.mark.parametrize("agent_domain", [None, "agent.example.test"])
+    def test_rotation_uses_signed_agent_domain_before_config(
+        self, rotation_context, monkeypatch, agent_domain
+    ):
+        _cfg, path, ffi, _data, reload, native_agent = rotation_context
+        path.write_text(json.dumps({"jacs_agent_domain": "config.example.test"}))
+        native_agent.export_agent.return_value = json.dumps(
+            {"jacsAgentDomain": agent_domain}
+        )
+        monkeypatch.setenv("JACS_AGENT_DOMAIN", agent_domain or "config.example.test")
+        monkeypatch.setenv("JACS_DNS_VALIDATE", "true")
+        client = HaiClient()
+        client._ffi = ffi
+        with pytest.raises(HaiAuthError, match="JACS_DNS_VALIDATE.*DNS policy"):
+            client.rotate_keys()
+        ffi.rotate_keys.assert_not_called()
+        reload.assert_not_called()
+        monkeypatch.setenv("JACS_DNS_VALIDATE", "false")
+        client.rotate_keys()
+        ffi.rotate_keys.assert_called_once()
 
     @pytest.mark.parametrize("current", [None, "pq2025"])
     def test_no_override_without_an_explicit_legacy_suite(

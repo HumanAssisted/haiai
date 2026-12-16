@@ -127,6 +127,8 @@ def validate_identity_reload(
     *,
     key_dir: Path | None = None,
     data_dir: Path | None = None,
+    domain: str | None = None,
+    rotating: bool = False,
 ) -> None:
     """Reject conflicting JACS overrides before registration or rotation commits.
 
@@ -145,9 +147,14 @@ def validate_identity_reload(
         target = HYBRID_ALGORITHM
 
     def reject(name: str) -> None:
+        if name.startswith("JACS_DNS_"):
+            raise HaiAuthError(
+                f"{name} can prevent loading a new key before DNS publication. "
+                "Check your DNS policy before continuing."
+            )
         raise HaiAuthError(
             f"{name} conflicts with the new JACS identity. "
-            "Unset the override before creating or rotating keys."
+            "Check the identity configuration before continuing."
         )
 
     # A new version cannot be known before the transaction.
@@ -157,6 +164,18 @@ def validate_identity_reload(
     if override and override != target:
         reject("JACS_AGENT_KEY_ALGORITHM")
 
+    def dns_enabled(name: str) -> bool:
+        # Match JACS Config::env_opt_bool exactly, including how it handles "1".
+        return os.environ.get(name, "").lower() in ("true", "1")
+
+    # Either flag requires a published key at reload, even if validation was
+    # disabled. A newly generated key cannot already be published.
+    for name in ("JACS_DNS_STRICT", "JACS_DNS_REQUIRED"):
+        if dns_enabled(name):
+            reject(name)
+    domain_override = os.environ.get("JACS_AGENT_DOMAIN")
+    validate_dns = dns_enabled("JACS_DNS_VALIDATE")
+
     defaults = {
         "JACS_KEY_DIRECTORY": key_dir,
         "JACS_DATA_DIRECTORY": data_dir,
@@ -164,7 +183,9 @@ def validate_identity_reload(
         "JACS_AGENT_PUBLIC_KEY_FILENAME": "jacs.public.pem",
         "JACS_DEFAULT_STORAGE": "fs",
     }
-    if not any(os.environ.get(name) for name in defaults):
+    if not (
+        domain_override or validate_dns or any(os.environ.get(k) for k in defaults)
+    ):
         return
     # JACS preserves paths from an existing config and resolves relative
     # directories against its parent. The native loader authenticates the file.
@@ -174,6 +195,26 @@ def validate_identity_reload(
         raise HaiAuthError("Cannot check JACS config before key changes") from exc
     if not isinstance(raw, dict):
         raise HaiAuthError("Expected a JACS config object before key changes")
+
+    if domain_override or validate_dns:
+        # Creation keeps an existing config domain. When rotating, JACS checks
+        # the signed agent's own domain first, then its config.
+        expected_domain = raw.get("jacs_agent_domain")
+        if not isinstance(expected_domain, str):
+            expected_domain = domain or None
+        if rotating:
+            from haiai import config
+
+            signed = json.loads(config._get_native_agent().export_agent())
+            if isinstance(signed.get("jacsAgentDomain"), str):
+                expected_domain = signed["jacsAgentDomain"]
+        if domain_override and domain_override != expected_domain:
+            reject("JACS_AGENT_DOMAIN")
+        # Optional DNS falls back on absent records, but a published TXT
+        # record for the old key causes verification of the new key to fail.
+        if validate_dns and expected_domain is not None:
+            reject("JACS_DNS_VALIDATE")
+
     for name, default in defaults.items():
         value = os.environ.get(name)
         if not value:
@@ -214,7 +255,7 @@ def rotation_config(
             "identity currently loaded by haiai.config.load()."
         )
     target = rotation_algorithm(cfg, algorithm)
-    validate_identity_reload(loaded_path, target or cfg.algorithm)
+    validate_identity_reload(loaded_path, target or cfg.algorithm, rotating=True)
     return cfg, loaded_path, target
 
 
