@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Patch ML-DSA verification — 2026-12-15
+
+- Update the Rust SDK lockfile to `fips204` 0.5.1 for RUSTSEC-2026-0682. Rebuild and redeploy affected binaries to pick up the fix. Existing keys and signing settings stay unchanged.
+
 ### Fix the managed-agent network allowlist — 2026-12-06
 
 - New environments created by `haiai deploy anthropic` allow the bare host
