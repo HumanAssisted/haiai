@@ -44,18 +44,26 @@ func LoadConfig(path string) (*Config, error) {
 	// JACS writes one signed identity reference in its canonical config.
 	// Never combine that ID with a legacy version or key location.
 	var canonical struct {
+		DocType  string  `json:"jacsType"`
 		Identity *string `json:"jacs_agent_id_and_version"`
 		KeyDir   *string `json:"jacs_key_directory"`
 	}
 	if err := json.Unmarshal(data, &canonical); err != nil {
 		return nil, wrapError(ErrConfigInvalid, err, "invalid JACS config: %s", path)
 	}
+	// A signed config has its own jacsId and jacsVersion. Its agent is
+	// identified only by jacs_agent_id_and_version.
+	isConfigDocument := canonical.DocType == "config"
+	if canonical.Identity == nil && (isConfigDocument || canonical.KeyDir != nil) {
+		return nil, newError(ErrConfigInvalid, "missing canonical JACS identity")
+	}
 	if canonical.Identity != nil {
 		id, version, ok := strings.Cut(*canonical.Identity, ":")
 		if !ok || strings.Contains(version, ":") || id == "" || version == "" ||
 			strings.TrimSpace(id) != id || strings.TrimSpace(version) != version ||
 			canonical.KeyDir == nil || strings.TrimSpace(*canonical.KeyDir) == "" ||
-			(cfg.JacsID != "" && cfg.JacsID != id) {
+			(canonical.DocType != "" && !isConfigDocument) ||
+			(!isConfigDocument && cfg.JacsID != "" && cfg.JacsID != id) {
 			return nil, newError(ErrConfigInvalid, "invalid or conflicting canonical JACS identity")
 		}
 		cfg.JacsID, cfg.JacsAgentVersion = id, version
@@ -90,8 +98,13 @@ func discoverConfigWithPath() (*Config, string, error) {
 
 	// 2. Current directory
 	const localPath = "jacs.config.json"
-	if cfg, err := LoadConfig(localPath); err == nil {
+	cfg, err := LoadConfig(localPath)
+	if err == nil {
 		return cfg, absPathOrOriginal(localPath), nil
+	}
+	// A broken local identity must never select another signer from home.
+	if e, ok := err.(*Error); !ok || e.Kind != ErrConfigNotFound {
+		return nil, "", err
 	}
 
 	// 3. Home directory

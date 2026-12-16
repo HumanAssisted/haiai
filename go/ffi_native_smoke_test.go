@@ -241,7 +241,11 @@ func TestNativeSmokeHybridRegistration(t *testing.T) {
 	if !ok {
 		t.Skip("haiai CLI unavailable")
 	}
-	dir := t.TempDir()
+	// JACS rejects symlink parents. On macOS the temp root may be /var.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve private smoke directory: %v", err)
+	}
 	configPath := filepath.Join(dir, "jacs.config.json")
 	t.Setenv("JACS_DEFAULT_STORAGE", "fs")
 	t.Setenv("JACS_PRIVATE_KEY_PASSWORD", "go-only-offline-smoke")

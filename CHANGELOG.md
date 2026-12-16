@@ -4,6 +4,7 @@
 
 ### Opt in to hybrid identities and scoped A2A credentials — 2026-12-15
 
+- Go uses the signed config’s agent reference for enrollment and rejects an invalid local identity before trying a home-directory signer.
 - Export the signed agent document and matching public PEM from one local signer snapshot across native bindings. Go registration can use the loaded identity directly.
 - Reject inconsistent registry keys before caching and normalize Ed25519 SPKI and RFC 10073 public keys. Python and Node check identity overrides before committing registration or rotation.
 - Pin source builds to JACS `5d7db7858d99`. The release check requires a patched JACS release before publishing any SDK.

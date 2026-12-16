@@ -304,3 +304,61 @@ func TestCanonicalJacsConfigAfterProvisioning(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigDocumentIDIsNotAgentID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jacs.config.json")
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"jacsType":"config","jacsId":"config-id","jacsVersion":"config-v",
+		"jacs_agent_id_and_version":"agent:agent-v","jacs_key_directory":"keys"}`)
+	cfg, err := LoadConfig(path)
+	if err != nil || cfg.JacsID != "agent" || cfg.JacsAgentVersion != "agent-v" {
+		t.Fatalf("did not select the referenced agent: %#v, %v", cfg, err)
+	}
+	for _, bad := range []string{
+		`{"jacsType":"config","jacsId":"config-id"}`,
+		`{"jacsType":"config","jacsId":"config-id","jacs_agent_id_and_version":null,"jacs_key_directory":"keys"}`,
+		`{"jacsType":"agent","jacsId":"agent","jacs_agent_id_and_version":"agent:v","jacs_key_directory":"keys"}`,
+		`{"jacsId":"other","jacs_agent_id_and_version":"agent:v","jacs_key_directory":"keys"}`,
+	} {
+		write(bad)
+		if _, err := LoadConfig(path); err == nil {
+			t.Fatalf("accepted invalid config %s", bad)
+		}
+	}
+}
+
+func TestBrokenLocalConfigDoesNotChooseHomeIdentity(t *testing.T) {
+	t.Setenv(envConfigPath, "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := os.Mkdir(filepath.Join(home, ".jacs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".jacs", "jacs.config.json"), []byte(`{"jacsId":"home-agent"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(orig) }()
+	if cfg, err := DiscoverConfig(); err != nil || cfg.JacsID != "home-agent" {
+		t.Fatalf("expected home agent when local file is absent: %v", err)
+	}
+	if err := os.WriteFile("jacs.config.json", []byte(`{"jacsType":"config","jacsId":"document"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverConfig(); err == nil {
+		t.Fatal("selected a signer despite invalid local config")
+	}
+}
