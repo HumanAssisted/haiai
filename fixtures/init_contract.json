@@ -1,5 +1,7 @@
 {
   "bootstrap_register": {
+    "default_algorithm": "pq2025",
+    "hybrid_algorithm": "mldsa87-ecdsa-p384-sha512",
     "method": "POST",
     "path": "/api/v1/agents/register",
     "auth_required": false,

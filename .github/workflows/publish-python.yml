@@ -22,6 +22,12 @@ jobs:
     outputs:
       version: ${{ steps.extract.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require released JACS dependencies
+        run: make check-jacs-release-python
       - name: Extract version from tag
         id: extract
         run: |
@@ -182,6 +188,7 @@ jobs:
 
   # Also build a pure-Python sdist (no binary — for source installs)
   build-sdist:
+    needs: extract-version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

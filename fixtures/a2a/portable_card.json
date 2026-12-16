@@ -1,0 +1,40 @@
+{
+  "_comment": "Stubbed MCP replies for SDK transport tests. Public keys and signatures here are placeholders. JACS performs cryptographic verification.",
+  "cardUri": "https://agent.example/.well-known/agent-card.json",
+  "template": {
+    "name": "Weather",
+    "description": "Return a forecast",
+    "supportedInterfaces": [{"url": "https://agent.example/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+    "capabilities": {"streaming": false, "pushNotifications": false, "extendedAgentCard": false},
+    "defaultInputModes": ["text/plain"],
+    "defaultOutputModes": ["application/json"],
+    "skills": [{"id": "forecast", "name": "Forecast", "description": "Return a forecast", "tags": ["weather"]}]
+  },
+  "signed": {
+    "scoped-pq": "{\"capabilities\": {\"extensions\": [{\"uri\": \"urn:jacs:a2a-scoped-v1\", \"params\": {\"jacsId\": \"weather\", \"jacsScopedKid\": \"scoped-pq\"}}]}, \"signatures\": [{\"protected\": \"header\", \"signature\": \"signature\"}]}",
+    "scoped-ec": "{\"capabilities\": {\"extensions\": [{\"uri\": \"urn:jacs:a2a-scoped-v1\", \"params\": {\"jacsId\": \"weather\", \"jacsScopedKid\": \"scoped-ec\"}}]}, \"signatures\": [{\"protected\": \"header\", \"signature\": \"signature\"}]}",
+    "root-pq": "{\"capabilities\": {\"extensions\": [{\"uri\": \"urn:jacs:provenance-v1\", \"params\": {\"jacsId\": \"weather\", \"jacsRootKid\": \"root-pq\"}}]}, \"signatures\": [{\"protected\": \"header\", \"signature\": \"signature\"}]}"
+  },
+  "cases": [
+    {
+      "scope": "local_only",
+      "algorithm": "pq2025",
+      "issuerAlgorithm": "mldsa87-ecdsa-p384-sha512",
+      "kid": "scoped-pq",
+      "jwk": {"kty": "AKP", "alg": "ML-DSA-87", "kid": "scoped-pq", "use": "sig", "pub": "scoped"}
+    },
+    {
+      "scope": "local_only",
+      "algorithm": "es256",
+      "issuerAlgorithm": "mldsa87-ecdsa-p384-sha512",
+      "kid": "scoped-ec",
+      "jwk": {"kty": "EC", "alg": "ES256", "kid": "scoped-ec", "use": "sig", "crv": "P-256", "x": "x", "y": "y"}
+    },
+    {
+      "scope": "direct_root",
+      "algorithm": "pq2025",
+      "kid": "root-pq",
+      "jwk": {"kty": "AKP", "alg": "ML-DSA-87", "kid": "root-pq", "use": "sig", "pub": "root"}
+    }
+  ]
+}

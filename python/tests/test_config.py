@@ -27,6 +27,24 @@ from tests.jacs_test_utils import create_signed_jacs_agent
 
 
 class TestLoad:
+    def test_legacy_hybrid_config_cannot_silently_provision_pq(self, tmp_path: Path):
+        from haiai import HYBRID_ALGORITHM
+
+        path = tmp_path / "legacy.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "jacsAgentName": "hybrid",
+                    "jacsAgentVersion": "legacy",
+                    "jacsKeyDir": "./keys",
+                    "jacs_agent_key_algorithm": HYBRID_ALGORITHM,
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="signed JACS config"):
+            load(str(path))
+        assert not (tmp_path / ".jacs_agent_config.json").exists()
+
     def test_load_missing_file(self) -> None:
         reset()
         with pytest.raises(FileNotFoundError, match="JACS config not found"):
@@ -64,6 +82,7 @@ class TestLoad:
         assert cfg.name == "TestAgent"
         assert cfg.version == fixture.version
         assert cfg.jacs_id == fixture.jacs_id
+        assert cfg.algorithm == config["jacs_agent_key_algorithm"]
         assert cfg.key_dir == str(fixture.key_dir)
 
         agent = get_agent()

@@ -164,6 +164,8 @@ export interface RegistrationResult {
 
 /** Options for key rotation. */
 export interface RotateKeysOptions {
+  /** Explicit JACS signing profile. Omit to preserve the existing profile. */
+  algorithm?: string;
   /** Whether to re-register with HAI after local rotation. Default: true. */
   registerWithHai?: boolean;
   /** HAI server URL (required if registerWithHai is true). */

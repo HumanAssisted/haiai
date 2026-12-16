@@ -1,7 +1,8 @@
 .PHONY: test test-python test-node test-go test-rust \
         smoke smoke-python smoke-node smoke-go \
         build-python-ffi build-node-ffi build-haiigo \
-        versions check-versions check-jacs-versions test-jacs-source \
+        versions check-versions check-jacs-versions check-jacs-release test-jacs-source \
+        check-jacs-release-rust check-jacs-release-node check-jacs-release-python \
         bump-version bump-jacs-version bump-jacs-versions \
         generate-knowledge check-knowledge \
         release-node release-python release-rust release-all \
@@ -210,8 +211,21 @@ check-jacs-versions:
 	@bash scripts/ci/check_jacs_source.sh "$(JACS_CI_REF)" "$(JACS_CI_VERSION)" "$(JACS_SOURCE_DIR)" "$(JACS_CI_CORE_VERSION)" "$(JACS_CI_NPM_VERSION)"
 	@echo "All native JACS dependency versions match: $(JACS_RUST)"
 
+# Source CI can exercise a reviewed commit before upstream publishes artifacts.
+# Guard tag creation and retry paths before they delete or push any tags.
+check-jacs-release: check-jacs-release-rust check-jacs-release-node check-jacs-release-python
+
+check-jacs-release-rust check-jacs-release-node check-jacs-release-python: check-jacs-release-%: check-jacs-versions
+	@python3 scripts/ci/check_jacs_release.py "$(JACS_CI_REF)" "$(JACS_CI_VERSION)" "$(JACS_CI_CORE_VERSION)" "$(JACS_CI_NPM_VERSION)" "$*"
+
+release-rust retry-rust: check-jacs-release-rust
+release-python retry-python: check-jacs-release-python
+release-node retry-node: check-jacs-release-node
+retry-everything: check-jacs-release
+
 test-jacs-source:
 	python3 scripts/ci/test_jacs_source.py
+	python3 scripts/ci/test_jacs_release.py
 
 # ============================================================================
 # GITHUB CI RELEASE (via git tags)
@@ -250,7 +264,7 @@ release-node:
 	git push origin node/v$(NODE_VERSION)
 	@echo "Tagged node/v$(NODE_VERSION) - CI will publish to npm"
 
-release-all: check-versions check-jacs-versions release-rust
+release-all: check-versions check-jacs-release release-rust
 	@echo "Waiting 30s for Rust CI to start building CLI binaries..."
 	@sleep 30
 	$(MAKE) release-python release-node
@@ -364,6 +378,7 @@ help:
 	@echo "  make versions        Show all detected versions"
 	@echo "  make check-versions       Verify all package versions match"
 	@echo "  make check-jacs-versions  Verify JACS dep versions match across SDKs"
+	@echo "  make check-jacs-release   Verify the JACS release tag and registry packages"
 	@echo "  make bump-version V=patch       Bump SDK version (major|minor|patch)"
 	@echo "  make bump-jacs-version V=0.9.10 Bump JACS dep version across all SDKs"
 	@echo ""

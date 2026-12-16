@@ -37,7 +37,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { JacsAgent } from '@hai.ai/jacs';
-import { HaiClient } from '../src/client.js';
+import { HaiClient, HYBRID_ALGORITHM } from '../src/client.js';
+import { TEST_PASSWORD } from './setup.js';
 
 const dynamicRequire = createRequire(import.meta.url);
 
@@ -351,6 +352,51 @@ describeWhenAvailable('haiinpm native FFI smoke test', () => {
     },
     30_000,
   );
+
+  it('preflights a stale pin, then reloads the exact committed hybrid signer', async () => {
+    const workdir = realpathSync(mkdtempSync(join(tmpdir(), 'haiai-smoke-rotation-')));
+    const saved = new Map(['JACS_PRIVATE_KEY_PASSWORD', 'JACS_AGENT_ID_AND_VERSION', 'JACS_AGENT_KEY_ALGORITHM']
+      .map(key => [key, process.env[key]] as const));
+    try {
+      delete process.env.JACS_AGENT_ID_AND_VERSION;
+      delete process.env.JACS_AGENT_KEY_ALGORITHM;
+      process.env.JACS_DEFAULT_STORAGE = 'fs';
+      process.env.JACS_PRIVATE_KEY_PASSWORD = TEST_PASSWORD;
+      const fresh = resolveFreshJacsAgentConfig(workdir);
+      if (!fresh.configPath) throw new Error(fresh.skipReason ?? 'Missing fresh JACS config');
+      const configPath = fresh.configPath;
+      const original = readFileSync(configPath, 'utf8');
+      const client = await HaiClient.create({ configPath, url: 'http://127.0.0.1:1' });
+      const before = client.exportKeys().publicKeyPem;
+      const rotate = { algorithm: HYBRID_ALGORITHM, registerWithHai: false };
+      process.env.JACS_AGENT_ID_AND_VERSION = JSON.parse(original).jacs_agent_id_and_version;
+      await expect(client.rotateKeys(rotate)).rejects.toThrow('JACS_AGENT_ID_AND_VERSION');
+      delete process.env.JACS_AGENT_ID_AND_VERSION;
+      process.env.JACS_AGENT_KEY_ALGORITHM = 'ring-Ed25519';
+      await expect(client.rotateKeys(rotate)).rejects.toThrow('JACS_AGENT_KEY_ALGORITHM');
+      expect(readFileSync(configPath, 'utf8')).toBe(original);
+      expect(client.exportKeys().publicKeyPem).toBe(before);
+      delete process.env.JACS_AGENT_KEY_ALGORITHM;
+
+      const result = await client.rotateKeys(rotate);
+      const signed = JSON.parse(result.signedAgentJson);
+      expect(signed.jacsId).toBe(client.jacsId);
+      expect(signed.jacsVersion).toBe(result.newVersion);
+      expect(signed.jacsPreviousVersion).toBe(result.oldVersion);
+      expect(signed.jacsSignature.signingAlgorithm).toBe(HYBRID_ALGORITHM);
+      expect(result.registeredWithHai).toBe(false);
+      const reopened = await HaiClient.create({ configPath });
+      expect(client.exportKeys().publicKeyPem).not.toBe(before);
+      expect(client.exportKeys()).toEqual(reopened.exportKeys());
+      expect(client.signMessage('new signer')).toBeTruthy();
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(workdir, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it(
     'buildRequestAuthHeader carries binary bytes through the public native facade',

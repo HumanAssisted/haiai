@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from haiai import HYBRID_ALGORITHM
 from haiai.client import register_new_agent
 
 
@@ -121,6 +122,200 @@ def test_register_new_agent_writes_private_key_with_0600(
     assert mode == 0o600
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("JACS_AGENT_ID_AND_VERSION", "old-id:old-version"),
+        ("JACS_AGENT_KEY_ALGORITHM", "pq2025"),
+        ("JACS_AGENT_KEY_ALGORITHM", "MLDSA87-ECDSA-P384-SHA512"),
+        ("JACS_KEY_DIRECTORY", "./old/keys"),
+        ("JACS_DATA_DIRECTORY", "./old/data"),
+        ("JACS_AGENT_PRIVATE_KEY_FILENAME", "old.private"),
+        ("JACS_AGENT_PUBLIC_KEY_FILENAME", "old.public"),
+        ("JACS_DEFAULT_STORAGE", "invalid"),
+        ("JACS_AGENT_DOMAIN", "other.example.test"),
+        ("JACS_DNS_REQUIRED", "TrUe"),
+        ("JACS_DNS_STRICT", "1"),
+        ("JACS_DNS_VALIDATE", "true"),
+    ],
+)
+def test_bootstrap_rejects_stale_overrides_before_registration(
+    tmp_path, loaded_config, monkeypatch, name, value
+):
+    from haiai import config
+    from haiai.errors import HaiAuthError
+
+    previous = config.get_agent()
+    adapter = MagicMock()
+    monkeypatch.setattr("haiai.client.FFIAdapter", adapter)
+    monkeypatch.setenv(name, value)
+    path = tmp_path / "new.config.json"
+    with pytest.raises(HaiAuthError, match=name):
+        register_new_agent(
+            "new-agent",
+            "owner@example.test",
+            algorithm=HYBRID_ALGORITHM,
+            config_path=str(path),
+            key_dir=str(tmp_path / "new" / "keys"),
+            domain="new.example.test" if name == "JACS_DNS_VALIDATE" else None,
+            registration_key="one-use-test-key",
+            quiet=True,
+        )
+    adapter.assert_not_called()
+    assert not path.exists()
+    assert config.get_agent() is previous
+    assert os.environ[name] == value
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_bootstrap_respects_effective_domain(tmp_path, monkeypatch, existing):
+    from haiai.errors import HaiAuthError
+
+    path = tmp_path / "jacs.config.json"
+    if existing:
+        path.write_text(json.dumps({"jacs_agent_domain": "saved.example.test"}))
+    requested = "new.example.test"
+    expected = "saved.example.test" if existing else requested
+    captured = {}
+    monkeypatch.setattr("haiai.client.FFIAdapter", _make_mock_ffi_adapter(captured))
+    monkeypatch.setenv("JACS_DNS_VALIDATE", "0")
+    monkeypatch.setenv("JACS_DNS_REQUIRED", "false")
+    monkeypatch.setenv("JACS_DNS_STRICT", "")
+
+    def bootstrap():
+        return register_new_agent(
+            "agent",
+            "owner@example.test",
+            config_path=str(path),
+            key_dir=str(tmp_path / "keys"),
+            domain=requested,
+            quiet=True,
+        )
+
+    monkeypatch.setenv("JACS_AGENT_DOMAIN", "other.example.test")
+    with pytest.raises(HaiAuthError, match="JACS_AGENT_DOMAIN"):
+        bootstrap()
+    assert not captured
+    monkeypatch.setenv("JACS_AGENT_DOMAIN", expected)
+    bootstrap()
+    assert captured["options"]["domain"] == requested
+
+
+@pytest.mark.parametrize(
+    ("requested", "canonical"),
+    [
+        ("ed25519", "ring-Ed25519"),
+        ("id-MLDSA87-ECDSA-P384-SHA512", HYBRID_ALGORITHM),
+        ("pq2025", "pq2025"),
+    ],
+)
+def test_bootstrap_accepts_compatible_overrides(
+    tmp_path, monkeypatch, requested, canonical
+):
+    captured = {}
+    monkeypatch.setattr("haiai.client.FFIAdapter", _make_mock_ffi_adapter(captured))
+    monkeypatch.setenv("JACS_AGENT_KEY_ALGORITHM", canonical)
+    monkeypatch.setenv("JACS_AGENT_ID_AND_VERSION", "")
+    monkeypatch.setenv("JACS_KEY_DIRECTORY", "./keys")
+    monkeypatch.setenv("JACS_DATA_DIRECTORY", "./data")
+    monkeypatch.setenv("JACS_DEFAULT_STORAGE", "remote")
+    # Optional validation has no work to do without a domain.
+    monkeypatch.setenv("JACS_DNS_VALIDATE", "1")
+    monkeypatch.setenv("JACS_AGENT_PRIVATE_KEY_FILENAME", "jacs.private.pem.enc")
+    monkeypatch.setenv("JACS_AGENT_PUBLIC_KEY_FILENAME", "jacs.public.pem")
+    register_new_agent(
+        "new-agent",
+        "owner@example.test",
+        algorithm=requested,
+        config_path=str(tmp_path / "jacs.config.json"),
+        key_dir=str(tmp_path / "keys"),
+        quiet=True,
+    )
+    assert captured["options"]["algorithm"] == requested
+
+
+def test_bootstrap_without_a_config_clears_the_previous_signer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from haiai import config
+
+    class Adapter:
+        def __init__(self, config_json: str):
+            pass
+
+        def register_new_agent(self, options: dict[str, Any]) -> dict[str, Any]:
+            fixture = (
+                Path(__file__).resolve().parents[2] / "fixtures/init_contract.json"
+            )
+            expected = json.loads(fixture.read_text())["bootstrap_register"]
+            assert options["algorithm"] == expected["hybrid_algorithm"]
+            # A legacy adapter may omit config_path. The previous signer
+            # and metadata must still be cleared.
+            return _fake_register_result(options)
+
+    path = tmp_path / "hybrid.config.json"
+    monkeypatch.setattr("haiai.client.FFIAdapter", Adapter)
+    monkeypatch.setenv("JACS_CONFIG_PATH", str(tmp_path / "previous.config.json"))
+    monkeypatch.setattr(config, "_agent", object())
+    try:
+        register_new_agent(
+            name="hybrid-agent",
+            owner_email="agent@example.test",
+            key_dir=str(tmp_path / "keys"),
+            config_path=str(path),
+            algorithm=HYBRID_ALGORITHM,
+            quiet=True,
+        )
+        assert not config.is_loaded()
+        with pytest.raises(RuntimeError, match="Nothing to save"):
+            config.save(str(path))
+    finally:
+        config.reset()
+
+
+def test_hybrid_bootstrap_reloads_and_preserves_signed_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from haiai import HaiClient, config
+    from tests.jacs_test_utils import create_signed_jacs_agent
+
+    path = tmp_path / "jacs.config.json"
+    monkeypatch.setenv("JACS_CONFIG_PATH", str(tmp_path / "previous.json"))
+
+    class Adapter:
+        def __init__(self, config_json: str):
+            pass
+
+        def register_new_agent(self, options: dict[str, Any]) -> dict[str, Any]:
+            fixture = create_signed_jacs_agent(
+                tmp_path,
+                name=options["agent_name"],
+                password=options["password"],
+                algorithm=options["algorithm"],
+            )
+            return {**fixture.info, "jacs_id": fixture.jacs_id}
+
+    monkeypatch.setattr("haiai.client.FFIAdapter", Adapter)
+    try:
+        result = register_new_agent(
+            name="hybrid-agent",
+            owner_email="agent@example.test",
+            key_dir=str(tmp_path / "keys"),
+            config_path=str(path),
+            algorithm=HYBRID_ALGORITHM,
+            quiet=True,
+        )
+        assert config.is_loaded()
+        assert config.get_config().algorithm == HYBRID_ALGORITHM
+        before = path.read_bytes()
+        config.save()
+        assert path.read_bytes() == before
+        payload = json.loads(HaiClient().register(preview=True).payload_json)
+        assert json.loads(payload["agent_json"])["jacsId"] == result.jacs_id
+    finally:
+        config.reset()
+
+
 def test_register_new_agent_defaults_to_secure_key_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -148,6 +343,7 @@ def test_register_new_agent_defaults_to_secure_key_dir(
         reset()
 
     expected_key_dir = (tmp_path / ".jacs" / "keys").resolve()
+    assert captured["options"]["algorithm"] == "pq2025"
     assert (expected_key_dir / "agent_private_key.pem").is_file()
     assert (expected_key_dir / "agent_public_key.pem").is_file()
     if os.name != "nt":

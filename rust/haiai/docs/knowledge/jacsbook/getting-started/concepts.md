@@ -66,7 +66,11 @@ Agreements collect multiple signatures over the same document payload.
 }
 ```
 
-An agreement is complete when the required signatures and quorum rules are satisfied.
+This legacy sidecar permits signature inspection only: its participant list,
+roles, question, context and quorum are unauthenticated. A claimed completion
+status is not consent-policy acceptance. New portable consent uses Agreement
+v3; native Agreement v2 inspection likewise keeps `policyAccepted=false`.
+See the [agreement guide](multi-agent-agreement.md) for the version boundaries.
 
 ## Verification
 
@@ -83,5 +87,6 @@ Supported algorithms:
 
 | Algorithm | Description |
 |-----------|-------------|
+| `pq2025` | Post-quantum ML-DSA-87 signatures (default) |
+| `mldsa87-ecdsa-p384-sha512` | Opt-in RFC 10073 hybrid ML-DSA-87 + ECDSA P-384 + SHA-512 signatures (current source) |
 | `ring-Ed25519` | Fast elliptic curve signatures |
-| `pq2025` | Post-quantum ML-DSA-87 signatures |

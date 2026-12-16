@@ -300,6 +300,14 @@ def _load_canonical(raw: dict, path: Path) -> tuple[AgentConfig, str]:
 
 def _load_legacy(raw: dict, path: Path) -> tuple[AgentConfig, str]:
     """Parse a legacy Python-wrapper config (camelCase). Returns (AgentConfig, shadow_config_path)."""
+    if any(
+        raw.get(field) not in (None, "pq2025")
+        for field in ("jacs_agent_key_algorithm", "jacsAgentKeyAlgorithm")
+    ):
+        raise ValueError(
+            "Legacy configs only support pq2025. Load the signed JACS config "
+            "to use a different signing algorithm."
+        )
     key_dir = _resolve_absolute_dir(raw["jacsKeyDir"], path.parent)
     cfg = AgentConfig(
         name=raw["jacsAgentName"],
@@ -364,7 +372,6 @@ def load(config_path: str | None = None) -> None:
 
     # Validate password is configured (fail early)
     load_private_key_password()
-    os.environ["JACS_CONFIG_PATH"] = jacs_config_path
 
     # Load agent from binding-core using SimpleAgent (handles key loading).
     try:
@@ -373,6 +380,16 @@ def load(config_path: str | None = None) -> None:
         from jacs.jacs import SimpleAgent as _SimpleAgent  # type: ignore[no-redef]
 
     native_agent = _SimpleAgent.load(str(Path(jacs_config_path).resolve()))
+    if is_canonical:
+        signed = json.loads(native_agent.export_agent())
+        if (
+            signed.get("jacsId") != parsed_config.jacs_id
+            or signed.get("jacsVersion") != parsed_config.version
+        ):
+            raise ValueError("Loaded JACS identity does not match the selected config")
+        parsed_config.algorithm = signed["jacsSignature"]["signingAlgorithm"]
+    else:
+        parsed_config.algorithm = "pq2025"
 
     # Wrap in adapter for JacsAgent API compatibility
     try:
@@ -384,6 +401,7 @@ def load(config_path: str | None = None) -> None:
 
     # Publish module state only after JACS has authenticated and loaded the
     # config. A failed load must not leave a half-loaded identity behind.
+    os.environ["JACS_CONFIG_PATH"] = jacs_config_path
     _config = parsed_config
     _native_agent = native_agent
     _agent = adapted_agent

@@ -1,5 +1,81 @@
 # A2A Integration Roadmap (HAIAI)
 
+## Signing an A2A 1.0 Agent Card
+
+Use a dedicated local [JACS A2A MCP session](https://github.com/HumanAssisted/JACS/blob/main/jacs-cli/README.md#a2a-agent-cards-in-the-current-source)
+with a portable JACS build that includes A2A. The source changes in
+[JACS #420](https://github.com/HumanAssisted/JACS/pull/420) are required.
+Check `jacs a2a capabilities` before deployment. The legacy
+`generate_well_known_documents` family still targets Ed25519 discovery.
+
+For a hybrid identity, provision a separate ML-DSA-87 card key on the host.
+Keep the identity password out of the signing process. Provisioning prompts
+for the identity password and a distinct scoped key password.
+
+```sh
+agent=.jacs/agent.json
+uri=https://agent.example/.well-known/agent-card.json
+jacs a2a provision --agent "$agent" --card-uri "$uri" --algorithm pq2025 \
+  --expires-at "$(( $(date +%s) + 3600 ))" --output grant.json
+kid=$(jq -er .kid grant.json)
+```
+
+Configure a trusted MCP client to launch
+`jacs a2a mcp --agent "$agent" --card-uri "$uri" --algorithm pq2025 --kid "$kid"`.
+Inject only `JACS_PROTOCOL_KEY_PASSWORD` from the host secret manager. Use
+the same local session for signing and verification. This Python example
+accepts an initialized MCP ClientSession, the trusted public identity from
+`jacs create`, the local grant and the original
+template text. The [shared test fixture](../fixtures/a2a/portable_card.json)
+contains an unsigned example under `template`.
+
+```python
+from haiai.a2a import A2ACardRoute, sign_agent_card_v1
+
+async def build_card(session, public_identity, grant, template_json):
+    async def call_tool(name, args):
+        reply = await session.call_tool(name, args)
+        if reply.isError or len(reply.content) != 1 or reply.content[0].type != "text":
+            raise RuntimeError("JACS A2A tool failed")
+        return reply.content[0].text
+
+    route = A2ACardRoute("https://agent.example/.well-known/agent-card.json",
+                         "local_only", "pq2025", public_identity["agent_id"],
+                         "mldsa87-ecdsa-p384-sha512", grant["kid"])
+    return await sign_agent_card_v1(template_json, route, call_tool)
+```
+
+| SDK | Helper | Return fields |
+| --- | --- | --- |
+| Python | `haiai.a2a.sign_agent_card_v1(template_json, route, call_tool)` | `card_json`, `jwks_json` |
+| Rust | `haiai::sign_agent_card_v1(template_json, route, call_tool)` | `card_json`, `jwks_json` |
+| Node | `signAgentCardV1(templateJson, route, callTool)` | `cardJson`, `jwksJson` |
+| Go | `haiai.SignAgentCardV1(ctx, templateJSON, route, callTool)` | `CardJSON`, `JWKSJSON` |
+
+Serve the returned card verbatim at the pinned URI and the public JWKS at
+`/.well-known/jwks.json`. Only the card JSON travels in tool arguments.
+The host pins the identity, URI and key at startup. Always take the expected
+route from trusted configuration. Session verification checks local grant
+status. Remote trust, freshness, publication and withdrawal on expiry or
+retirement remain the publisher's responsibility.
+
+Direct signing uses `direct_root`, the identity credential and `pq2025` for
+both the card and issuer algorithm. Pin the expected JACS ID and key ID
+in every SDK route. For a direct route, obtain the current root JWK
+`kid` from the trusted identity record and refresh it after rotation.
+Omit `--kid` on the direct MCP host command. That flag selects a scoped key. A hybrid identity always uses
+`local_only` and a scoped key. Use a separate `es256` grant only for a peer
+requiring classical compatibility. Its card signature is classical even
+when a hybrid root authorizes the key. An error never triggers a retry
+with a different key or algorithm.
+
+To exercise a real hybrid issuer and MCP session, install the Python SDK's
+development and MCP extras and run the following from this repository.
+
+```sh
+JACS_A2A_CLI=/path/to/portable/jacs python -m pytest python/tests/test_a2a_contract.py
+```
+
 ## Scope
 
 This roadmap defines a practical, DRY, TDD-first plan to make A2A a first-class capability in `haiai` while preserving the architecture boundary:

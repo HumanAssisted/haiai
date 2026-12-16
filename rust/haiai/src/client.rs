@@ -466,6 +466,11 @@ impl<P: JacsProvider> HaiClient<P> {
         self.jacs.jacs_id()
     }
 
+    /// Borrow the same authenticated identity used by this client.
+    pub fn jacs_provider(&self) -> &P {
+        self.jacs.as_ref()
+    }
+
     pub fn base_url(&self) -> &str {
         &self.base_url
     }

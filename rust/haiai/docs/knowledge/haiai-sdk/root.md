@@ -240,23 +240,28 @@ text; caller HTML and reserved HAI/JACS markers are rejected. Use
 
 ## Platform compatibility
 
-This source integrates request-bound JACS v2 authentication through the shared
-Rust transport and JACS 0.16.1. Authenticated requests bind the final method,
-URL, exact body bytes and configured audience; context-free helpers fail with
-an actionable error. Current HAI API source requires this v2 contract. Configure
-matching SDK/API ingress origins and audiences, and deploy compatible builds
-together. JACS 0.16.1 is released. HAIAI 0.4.1 remains unpublished; the checked
-SDK registries still serve 0.4.0 as of November 3, 2026. CI pins JACS main
-commit `42847adb6d12dfaeefac14fa9771c872f2b41758` and uses its 0.16.1 native
-adapters under `archive/native`, backed by portable core 0.16.1. That commit is
-main after the 0.16.1 release, so it is not the published 0.16.1 package bytes:
-it also carries the SQLite advisory fix and the Rust 1.100.0 pin. CI validates
-these versions separately. Native MCP uses the `jacs-mcp-compat` package while
-preserving the SDK's existing imports and tool contracts. Source validation does
-not imply that HAIAI 0.4.1 packages have been published. Local signing remains
-independent of API admission. See [the request-auth contract](docs/HAIAI_LANGUAGE_SYNC_GUIDE.md#authentication-header-format), the existing
-[JACS security policy](https://github.com/HumanAssisted/JACS/blob/main/SECURITY.md)
-and [local security guide](rust/haiai/docs/knowledge/jacsbook/advanced/security.md).
+The Rust transport uses request-bound JACS v2 authentication. It signs the
+final HTTP method, URL, exact body and audience. Configure matching ingress
+origins and audiences in the SDK and API. See the [request-auth contract](docs/HAIAI_LANGUAGE_SYNC_GUIDE.md#authentication-header-format).
+
+New agents default to `pq2025`. To require both ML-DSA-87 and ECDSA P-384 on
+every JACS signature, choose the RFC 10073 profile when creating the identity.
+
+```sh
+haiai init --name myagent --algorithm mldsa87-ecdsa-p384-sha512 --register=false
+```
+
+Load the resulting JACS config in the SDK. Keep existing keys and use their
+registered algorithm. A failed hybrid signature must never trigger a retry with
+only one component. For external protocols use the [A2A host setup](docs/A2A_INTEGRATION_ROADMAP.md)
+to provision scoped card keys with a separate lifetime. The SDK receives signed
+cards and public JWKS, and the identity key stays with JACS.
+
+CI checks out [JACS #420](https://github.com/HumanAssisted/JACS/pull/420) at
+`5d7db7858d9960df59104fd8517812bb74a59f9d`. Its native adapters, including
+`jacs-mcp-compat`, and portable core carry source version 0.17.0. The published
+0.17.0 packages predate that change. Publishing this SDK requires a coordinated
+patched JACS release and the [release checks](docs/HAIAI_LANGUAGE_SYNC_GUIDE.md).
 
 ## Choosing an endpoint
 

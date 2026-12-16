@@ -28,6 +28,94 @@ const (
 	A2ATrustPolicyStrict   A2ATrustPolicy = "strict"
 )
 
+// A2ACardRoute holds independent expectations for a trusted jacs a2a mcp session.
+// Both modes pin JacsID, IssuerAlgorithm and KID to reject stale signing keys.
+type A2ACardRoute struct {
+	CardURI         string
+	Scope           string
+	Algorithm       string
+	JacsID          string
+	IssuerAlgorithm string
+	KID             string
+}
+
+// SignedA2ACard carries the exact signed JSON and the corresponding public JWKS.
+// Local verification does not establish remote freshness.
+type SignedA2ACard struct {
+	CardJSON string
+	JWKSJSON string
+}
+
+// SignAgentCardV1 signs and locally verifies a raw A2A 1.0 template in one
+// trusted session. callTool must return the sole text result or an error.
+func SignAgentCardV1(
+	ctx context.Context,
+	templateJSON string,
+	route A2ACardRoute,
+	callTool func(context.Context, string, map[string]string) (string, error),
+) (*SignedA2ACard, error) {
+	direct := route.Scope == "direct_root" && route.Algorithm == "pq2025" && route.IssuerAlgorithm == "pq2025"
+	scoped := route.Scope == "local_only" && (route.Algorithm == "pq2025" || route.Algorithm == "es256") &&
+		(route.IssuerAlgorithm == "pq2025" || route.IssuerAlgorithm == HybridAlgorithm)
+	if !(direct || scoped) || route.JacsID == "" || strings.TrimSpace(route.JacsID) != route.JacsID ||
+		route.KID == "" || strings.TrimSpace(route.KID) != route.KID || strings.TrimSpace(route.CardURI) != route.CardURI ||
+		!strings.HasPrefix(route.CardURI, "https://") || callTool == nil {
+		return nil, fmt.Errorf("invalid A2A card route or session")
+	}
+	signed, err := callTool(ctx, "jacs_a2a_sign", map[string]string{"card": templateJSON})
+	if err != nil {
+		return nil, err
+	}
+	var card struct {
+		Signatures   []map[string]string `json:"signatures"`
+		Capabilities struct {
+			Extensions []struct {
+				URI    string            `json:"uri"`
+				Params map[string]string `json:"params"`
+			} `json:"extensions"`
+		} `json:"capabilities"`
+	}
+	if json.Unmarshal([]byte(signed), &card) != nil || len(card.Signatures) != 1 || len(card.Signatures[0]) != 2 || len(card.Capabilities.Extensions) == 0 ||
+		card.Signatures[0]["protected"] == "" || card.Signatures[0]["signature"] == "" {
+		return nil, fmt.Errorf("invalid JACS A2A signed card")
+	}
+	verified, err := callTool(ctx, "jacs_a2a_verify", map[string]string{"card": signed})
+	if err != nil {
+		return nil, err
+	}
+	var evidence map[string]any
+	if json.Unmarshal([]byte(verified), &evidence) != nil {
+		return nil, fmt.Errorf("invalid JACS A2A verification result")
+	}
+	// Only publish the exact public fields returned by the JACS profile.
+	jwk, _ := evidence["jwk"].(map[string]any)
+	text := func(field string) string { s, _ := jwk[field].(string); return s }
+	public := route.Algorithm == "pq2025" && len(jwk) == 5 && jwk["kty"] == "AKP" &&
+		jwk["alg"] == "ML-DSA-87" && text("pub") != ""
+	if route.Algorithm == "es256" {
+		public = len(jwk) == 7 && jwk["kty"] == "EC" && jwk["alg"] == "ES256" &&
+			jwk["crv"] == "P-256" && text("x") != "" && text("y") != ""
+	}
+	extension := card.Capabilities.Extensions[0]
+	uri, keyField := "urn:jacs:provenance-v1", "jacsRootKid"
+	if scoped {
+		uri, keyField = "urn:jacs:a2a-scoped-v1", "jacsScopedKid"
+	}
+	if !public || evidence["valid"] != true || evidence["cardUri"] != route.CardURI ||
+		extension.URI != uri || extension.Params["jacsId"] != route.JacsID ||
+		extension.Params[keyField] != text("kid") || (scoped && evidence["issuerAlgorithm"] != route.IssuerAlgorithm) ||
+		evidence["scope"] != route.Scope || evidence["algorithm"] != route.Algorithm ||
+		evidence["freshness"] != "unchecked" || text("kid") == "" || jwk["use"] != "sig" ||
+		evidence["kid"] != text("kid") || route.KID != text("kid") {
+		return nil, fmt.Errorf("JACS A2A verification did not match the selected route")
+	}
+	jwks, err := json.Marshal(map[string]any{"keys": []map[string]any{jwk}})
+	if err != nil {
+		return nil, err
+	}
+	return &SignedA2ACard{CardJSON: signed, JWKSJSON: string(jwks)}, nil
+}
+
 // A2AIntegration is a facade for A2A workflows built on top of this HAI client.
 //
 // It reuses SDK signing/transport/email capabilities while keeping A2A-specific
@@ -389,7 +477,8 @@ func (a *A2AIntegration) CreateChainOfCustody(artifacts []*A2AWrappedArtifact) *
 	}
 }
 
-// GenerateWellKnownDocuments builds a standard .well-known bundle for A2A discovery.
+// GenerateWellKnownDocuments builds a legacy Ed25519 discovery bundle.
+// Use SignAgentCardV1 for JACS protocol keys.
 func (a *A2AIntegration) GenerateWellKnownDocuments(
 	agentCard *A2AAgentCard,
 	jwsSignature string,
@@ -898,4 +987,3 @@ func resolveCardProfile(card *A2AAgentCard) string {
 	}
 	return A2AProtocolVersion04
 }
-

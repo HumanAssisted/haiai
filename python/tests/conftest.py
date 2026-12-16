@@ -339,6 +339,9 @@ class MockFFIAdapter:
     def export_agent_json(self) -> dict:
         return self._record("export_agent_json")
 
+    def export_registration_identity(self) -> dict:
+        return self._record("export_registration_identity")
+
     def jacs_id_sync(self) -> str:
         return self._record("jacs_id")
 
@@ -714,6 +717,9 @@ class MockAsyncFFIAdapter(MockFFIAdapter):
 
     async def register_new_agent(self, options: dict) -> dict:  # type: ignore[override]
         return self._record("register_new_agent", options)
+
+    async def export_registration_identity(self) -> dict:  # type: ignore[override]
+        return self._record("export_registration_identity")
 
     async def sign_email_raw(self, raw_email_b64: str) -> str:  # type: ignore[override]
         return self._record("sign_email_raw", raw_email_b64)

@@ -459,6 +459,13 @@ pub trait JacsProvider: Send + Sync {
         Err(HaiError::Provider("request-bound key rotation registration is not supported by this provider; implement rotate_for_registration or choose local-only rotation".into()))
     }
 
+    /// Export the signed document and public PEM from one identity snapshot.
+    fn export_registration_identity(&self) -> Result<(String, String)> {
+        Err(HaiError::Provider(
+            "registration export requires a local JACS identity".into(),
+        ))
+    }
+
     /// Export the current agent document as a JSON string.
     ///
     /// **Deprecated:** Use [`JacsAgentLifecycle::export_agent_json()`] instead.
@@ -1581,6 +1588,10 @@ impl JacsProvider for Box<dyn JacsProvider> {
         (**self).rotate_for_registration(url, audience, algorithm)
     }
 
+    fn export_registration_identity(&self) -> Result<(String, String)> {
+        (**self).export_registration_identity()
+    }
+
     fn export_agent_json(&self) -> Result<String> {
         (**self).export_agent_json()
     }
@@ -1714,6 +1725,10 @@ impl JacsProvider for Box<dyn JacsMediaProvider> {
         algorithm: Option<&str>,
     ) -> Result<RotationRegistrationRequest> {
         (**self).rotate_for_registration(url, audience, algorithm)
+    }
+
+    fn export_registration_identity(&self) -> Result<(String, String)> {
+        (**self).export_registration_identity()
     }
 
     fn export_agent_json(&self) -> Result<String> {

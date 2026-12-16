@@ -352,7 +352,7 @@ fn ffi_method_parity_includes_media_local_section() {
 }
 
 #[test]
-fn ffi_method_parity_total_count_is_111() {
+fn ffi_method_parity_total_count_is_112() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/ffi_method_parity.json");
     let raw =
@@ -362,11 +362,12 @@ fn ffi_method_parity_total_count_is_111() {
     let total = val["total_method_count"]
         .as_u64()
         .expect("total_method_count must be a number");
-    // Five conflict methods and request-bound auth are included in the contract.
-    assert_eq!(
-        total, 111,
-        "total_method_count must include conflict methods and request-bound auth"
-    );
+    assert_eq!(total, 112, "count must include paired identity export");
+    assert!(val["methods"]["jacs_delegation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|method| method["name"] == "export_registration_identity"));
 
     let methods = val["methods"]
         .as_object()

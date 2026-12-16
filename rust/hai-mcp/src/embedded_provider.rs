@@ -706,6 +706,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn embedded_hybrid_identity_authenticates_with_its_registered_public_key() {
+        let mut agent = Agent::ephemeral(haiai::HYBRID_ALGORITHM).unwrap();
+        let template = jacs::create_minimal_blank_agent("ai".into(), None, None, None).unwrap();
+        agent
+            .create_agent_and_load(&template, true, Some(haiai::HYBRID_ALGORITHM))
+            .unwrap();
+        let key_id = agent.get_lookup_id().unwrap();
+        let embedded = EmbeddedJacsProvider::new(
+            Arc::new(StdMutex::new(agent)),
+            PathBuf::new(),
+            JacsConfigEnvSnapshot::empty(),
+        )
+        .unwrap();
+        assert_eq!(embedded.algorithm(), haiai::HYBRID_ALGORITHM);
+        let pem = embedded.public_key_pem().unwrap();
+        // Registration carries SPKI PEM. JACS request auth pins raw key bytes.
+        let raw = jacs::crypt::decode_composite_public_key_bytes(pem.as_bytes()).unwrap();
+        let url = "https://hai.example/api/v1/agents/me";
+        let header = embedded
+            .build_request_auth_header("GET", url, b"", "hai.example")
+            .unwrap();
+        jacs::protocol::verify_request_auth_header_with_trusted_key_and_algorithm_without_replay(
+            &header,
+            &raw,
+            jacs::protocol::SigningAlgorithm::CompositeMldsa87P384,
+            &key_id,
+            "GET",
+            url,
+            b"",
+            "hai.example",
+            60,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn embedded_provider_authenticates_exact_client_request_with_shared_identity() {
         let (_temp_dir, config_path) = write_temp_fixture_config();
         let shared = LoadedSharedAgent::load_from_config_path(&config_path).expect("load shared");

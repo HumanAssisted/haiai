@@ -94,13 +94,13 @@ class TestAsyncSignaturesMatchSync:
         )
         assert (
             inspect.signature(HaiClient.rotate_keys).parameters["algorithm"].default
-            == "pq2025"
+            is None
         )
         assert (
             inspect.signature(AsyncHaiClient.rotate_keys)
             .parameters["algorithm"]
             .default
-            == "pq2025"
+            is None
         )
 
 
@@ -200,14 +200,20 @@ class TestAsyncRotateKeysBehavior:
     """Rotation must stay on the existing async FFI client and its pinned context."""
 
     @pytest.mark.parametrize("registered", [True, False])
+    @pytest.mark.parametrize("hybrid", [True, False])
     async def test_rotate_keys_delegates_to_existing_async_ffi(
-        self, loaded_config, tmp_path, monkeypatch, registered
+        self, loaded_config, tmp_path, monkeypatch, registered, hybrid
     ) -> None:
         from haiai import config as config_mod
         from haiai.async_client import AsyncHaiClient
         from haiai.models import RotationResult
 
         cfg = config_mod.get_config()
+        if hybrid:
+            from haiai import HYBRID_ALGORITHM
+
+            cfg = replace(cfg, algorithm=HYBRID_ALGORITHM)
+            monkeypatch.setattr(config_mod, "_config", cfg)
         config_path = tmp_path / "canonical.config.json"
         monkeypatch.setattr(config_mod, "_loaded_config_path", config_path)
         native_agent = Mock()
@@ -249,11 +255,11 @@ class TestAsyncRotateKeysBehavior:
             result = await client.rotate_keys(
                 hai_url="https://staging.hai.example/",
                 config_path=str(config_path),
-                algorithm="ring-Ed25519",
+                **({} if hybrid else {"algorithm": "ring-Ed25519"}),
             )
 
         ffi.rotate_keys.assert_awaited_once_with(
-            {"register_with_hai": True, "algorithm": "ring-Ed25519"}
+            {"register_with_hai": True, "algorithm": None if hybrid else "ring-Ed25519"}
         )
         ffi.register.assert_not_called()
         sync_rotate.assert_not_called()

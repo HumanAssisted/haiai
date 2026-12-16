@@ -1,6 +1,108 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { AgentConfig } from './types.js';
+import { AuthenticationError } from './errors.js';
+
+/** JACS writes canonical labels to the signed configuration. These are
+ * accepted request aliases only. A stale environment value is never rewritten. */
+function signedAlgorithm(label: string | undefined): string | undefined {
+  if (label === 'ed25519') return 'ring-Ed25519';
+  if (label === 'MLDSA87-ECDSA-P384-SHA512' || label === 'id-MLDSA87-ECDSA-P384-SHA512') {
+    return 'mldsa87-ecdsa-p384-sha512';
+  }
+  return label;
+}
+
+type IdentitySettings = {
+  jacs_agent_key_algorithm?: string;
+  jacs_agent_private_key_filename?: string;
+  jacs_agent_public_key_filename?: string;
+  jacs_key_directory?: string;
+  jacs_data_directory?: string;
+  jacs_default_storage?: string;
+  jacs_agent_id_and_version?: string;
+  jacs_agent_domain?: string;
+};
+
+/** Check before key creation or rotation can consume a registration token or
+ * commit a new key. Never mutate process.env across native or concurrent work. */
+function checkIdentityOverrides(configPath: string, settings: IdentitySettings): void {
+  const expected: Record<string, string | undefined> = {
+    // A new identity or version cannot be pinned in advance.
+    JACS_AGENT_ID_AND_VERSION: undefined,
+    JACS_AGENT_KEY_ALGORITHM: signedAlgorithm(settings.jacs_agent_key_algorithm),
+    JACS_AGENT_DOMAIN: settings.jacs_agent_domain,
+    JACS_AGENT_PRIVATE_KEY_FILENAME: settings.jacs_agent_private_key_filename ?? 'jacs.private.pem.enc',
+    JACS_AGENT_PUBLIC_KEY_FILENAME: settings.jacs_agent_public_key_filename ?? 'jacs.public.pem',
+    JACS_KEY_DIRECTORY: settings.jacs_key_directory,
+    JACS_DATA_DIRECTORY: settings.jacs_data_directory,
+    JACS_DEFAULT_STORAGE: settings.jacs_default_storage ?? 'fs',
+  };
+  const configDir = dirname(configPath);
+  // These outer document stores all use the filesystem for the local signer.
+  const signerStorage = (value?: string) =>
+    value === 'remote' || value === 'sqlite' || value === 'rusqlite' ? 'fs' : value;
+  for (const [key, value] of Object.entries(expected)) {
+    const override = process.env[key];
+    if (!override || override === value) continue;
+    if (key === 'JACS_DEFAULT_STORAGE' && signerStorage(override) === signerStorage(value)) continue;
+    if ((key === 'JACS_KEY_DIRECTORY' || key === 'JACS_DATA_DIRECTORY') && value
+      && resolve(configDir, override) === resolve(configDir, value)) continue;
+    throw new AuthenticationError(`Conflicting ${key} would prevent loading the new JACS identity. Check the identity configuration before continuing.`);
+  }
+
+  // Match JACS Config::env_opt_bool exactly. Strict and required demand a
+  // published key even if no domain exists. Optional validation can reject
+  // the old TXT record, but has no effect without a domain.
+  for (const key of ['JACS_DNS_STRICT', 'JACS_DNS_REQUIRED', 'JACS_DNS_VALIDATE']) {
+    const value = process.env[key];
+    if (value !== '1' && value?.toLowerCase() !== 'true') continue;
+    if (key === 'JACS_DNS_VALIDATE' && settings.jacs_agent_domain == null) continue;
+    throw new AuthenticationError(`${key} can prevent loading a new key before DNS publication. Check your DNS policy before continuing.`);
+  }
+}
+
+async function identitySettings(configPath: string, allowMissing: boolean): Promise<IdentitySettings> {
+  try {
+    const raw: unknown = JSON.parse(await readFile(configPath, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as IdentitySettings;
+  } catch (error) {
+    if (allowMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+  }
+  throw new AuthenticationError('Cannot check the JACS config before changing keys.');
+}
+
+export async function checkBootstrapConfig(
+  configPath: string, algorithm: string, keyDir: string, dataDir: string, domain?: string,
+): Promise<void> {
+  // JACS retains directories and filenames from an existing config even
+  // when the request specifies different defaults for a new workspace.
+  const existing = await identitySettings(configPath, true);
+  checkIdentityOverrides(configPath, {
+    jacs_key_directory: keyDir,
+    jacs_data_directory: dataDir,
+    ...existing,
+    jacs_agent_domain: existing.jacs_agent_domain ?? (domain || undefined),
+    jacs_agent_key_algorithm: algorithm,
+  });
+}
+
+export async function checkRotationConfig(
+  configPath: string, canonical: boolean, id: string, version: string, algorithm?: string, signedDomain?: string,
+): Promise<string | undefined> {
+  const settings = await identitySettings(configPath, false);
+  if (canonical && settings.jacs_agent_id_and_version !== `${id}:${version}`) {
+    throw new AuthenticationError('Saved JACS identity changed. Reopen the client before rotating.');
+  }
+  const target = signedAlgorithm(algorithm ?? settings.jacs_agent_key_algorithm);
+  checkIdentityOverrides(configPath, {
+    ...settings,
+    // The signed agent document takes precedence over the config during self-verification.
+    jacs_agent_domain: signedDomain ?? settings.jacs_agent_domain,
+    jacs_agent_key_algorithm: target,
+  });
+  return target;
+}
 
 const ENV_PASSWORD = 'JACS_PRIVATE_KEY_PASSWORD';
 const ENV_PASSWORD_FILE = 'JACS_PASSWORD_FILE';
@@ -223,6 +325,10 @@ function loadLegacy(json: Record<string, unknown>, configDir: string): AgentConf
  *   presence of `jacsAgentName` + `jacsAgentVersion` + `jacsKeyDir`.
  */
 export async function loadConfig(configPath?: string): Promise<AgentConfig> {
+  return (await loadConfigWithFormat(configPath)).config;
+}
+
+export async function loadConfigWithFormat(configPath?: string): Promise<{ config: AgentConfig; canonical: boolean }> {
   const resolvedPath = configPath
     ?? process.env.JACS_CONFIG_PATH
     ?? './jacs.config.json';
@@ -236,10 +342,10 @@ export async function loadConfig(configPath?: string): Promise<AgentConfig> {
   const isLegacy = LEGACY_FIELDS.every((k) => typeof json[k] === 'string' && (json[k] as string).length > 0);
 
   if (isCanonical) {
-    return loadCanonical(json, configDir);
+    return { config: await loadCanonical(json, configDir), canonical: true };
   }
   if (isLegacy) {
-    return loadLegacy(json, configDir);
+    return { config: loadLegacy(json, configDir), canonical: false };
   }
 
   const missingCanonical = CANONICAL_FIELDS.filter((k) => !(typeof json[k] === 'string' && (json[k] as string).length > 0));

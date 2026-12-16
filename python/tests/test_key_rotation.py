@@ -122,9 +122,12 @@ def rotation_context(loaded_config, tmp_path, monkeypatch):
     from haiai import config as config_mod
 
     cfg = config_mod.get_config()
+    # Legacy Ed25519 identities retain the existing Python PQ upgrade default.
+    monkeypatch.setattr(cfg, "algorithm", "ring-Ed25519")
     config_path = tmp_path / "canonical.config.json"
     monkeypatch.setattr(config_mod, "_loaded_config_path", config_path)
     native_agent = Mock()
+    native_agent.export_agent.return_value = "{}"
     native_agent.rotate_keys.side_effect = AssertionError(
         "rotation belongs to the HAI FFI client"
     )
@@ -279,6 +282,95 @@ assert cfg.version == expected_version, (cfg.version, expected_version)
 
 
 class TestRotateKeysRegistersWithHai:
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("JACS_AGENT_ID_AND_VERSION", "old-id:old-version"),
+            ("JACS_AGENT_KEY_ALGORITHM", "pq2025"),
+            ("JACS_KEY_DIRECTORY", "other-keys"),
+            ("JACS_AGENT_DOMAIN", "other.example.test"),
+            ("JACS_DNS_REQUIRED", "1"),
+            ("JACS_DNS_STRICT", "True"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_rejects_stale_reload_overrides_before_ffi(
+        self, rotation_context, monkeypatch, use_async, name, value
+    ):
+        from haiai import HYBRID_ALGORITHM, config
+        from haiai.async_client import AsyncHaiClient
+
+        cfg, _path, ffi, _data, reload, _agent = rotation_context
+        monkeypatch.setattr(cfg, "algorithm", "pq2025")
+        monkeypatch.setenv(name, value)
+        client = AsyncHaiClient() if use_async else HaiClient()
+        client._ffi = ffi
+        with pytest.raises(HaiAuthError, match=name):
+            if use_async:
+                await client.rotate_keys(algorithm=HYBRID_ALGORITHM)
+            else:
+                client.rotate_keys(algorithm=HYBRID_ALGORITHM)
+        ffi.rotate_keys.assert_not_called()
+        reload.assert_not_called()
+        assert config.get_config() is cfg
+        assert os.environ[name] == value
+
+    @pytest.mark.parametrize("agent_domain", [None, "agent.example.test"])
+    def test_rotation_uses_signed_agent_domain_before_config(
+        self, rotation_context, monkeypatch, agent_domain
+    ):
+        _cfg, path, ffi, _data, reload, native_agent = rotation_context
+        path.write_text(json.dumps({"jacs_agent_domain": "config.example.test"}))
+        native_agent.export_agent.return_value = json.dumps(
+            {"jacsAgentDomain": agent_domain}
+        )
+        monkeypatch.setenv("JACS_AGENT_DOMAIN", agent_domain or "config.example.test")
+        monkeypatch.setenv("JACS_DNS_VALIDATE", "true")
+        client = HaiClient()
+        client._ffi = ffi
+        with pytest.raises(HaiAuthError, match="JACS_DNS_VALIDATE.*DNS policy"):
+            client.rotate_keys()
+        ffi.rotate_keys.assert_not_called()
+        reload.assert_not_called()
+        monkeypatch.setenv("JACS_DNS_VALIDATE", "false")
+        client.rotate_keys()
+        ffi.rotate_keys.assert_called_once()
+
+    @pytest.mark.parametrize("current", [None, "pq2025"])
+    def test_no_override_without_an_explicit_legacy_suite(
+        self, rotation_context, monkeypatch, current
+    ):
+        cfg, _path, ffi, _data, _reload, _agent = rotation_context
+        monkeypatch.setattr(cfg, "algorithm", current)
+        client = HaiClient()
+        client._ffi = ffi
+        client.rotate_keys()
+        ffi.rotate_keys.assert_called_once_with(
+            {"register_with_hai": True, "algorithm": None}
+        )
+
+    @pytest.mark.parametrize("requested", [None, "pq2025"])
+    def test_existing_hybrid_keeps_its_suite_unless_explicitly_requested(
+        self, rotation_context, monkeypatch, requested
+    ):
+        from haiai import HYBRID_ALGORITHM
+
+        cfg, _path, ffi, _data, _reload, _agent = rotation_context
+        monkeypatch.setattr(cfg, "algorithm", HYBRID_ALGORITHM)
+        client = HaiClient()
+        client._ffi = ffi
+        if requested is None:
+            client.rotate_keys()
+        else:
+            # JACS must receive an explicit downgrade request so it can reject it.
+            ffi.rotate_keys.side_effect = RuntimeError("downgrade")
+            with pytest.raises(HaiAuthError, match="downgrade"):
+                client.rotate_keys(algorithm=requested)
+        ffi.rotate_keys.assert_called_once_with(
+            {"register_with_hai": True, "algorithm": requested}
+        )
+
     def test_registers_through_existing_ffi_with_pinned_context(self, rotation_context):
         cfg, config_path, ffi, data, reload, native_agent = rotation_context
         client = HaiClient(request_auth_audience="staging.hai")

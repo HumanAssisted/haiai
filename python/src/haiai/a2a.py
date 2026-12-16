@@ -7,9 +7,118 @@ keeping implementation ownership in `jacs`.
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from haiai._optional import load_optional_module, require_attr
+
+
+@dataclass(frozen=True)
+class A2ACardRoute:
+    """Independent expectations for a trusted, host-pinned jacs a2a mcp session."""
+
+    card_uri: str
+    scope: Literal["direct_root", "local_only"]
+    algorithm: Literal["pq2025", "es256"]
+    jacs_id: str
+    issuer_algorithm: Literal["pq2025", "mldsa87-ecdsa-p384-sha512"]
+    kid: str
+
+
+@dataclass(frozen=True)
+class SignedA2ACard:
+    """Exact Agent Card and public JWKS JSON. Local checks do not prove freshness."""
+
+    card_json: str
+    jwks_json: str
+
+
+async def sign_agent_card_v1(
+    template_json: str,
+    route: A2ACardRoute,
+    call_tool: Callable[[str, dict[str, str]], Awaitable[str]],
+) -> SignedA2ACard:
+    """Sign and locally verify an A2A 1.0 card in a single trusted session.
+
+    Return the sole text result from call_tool and raise on any MCP error.
+    Pass raw JSON so JACS can reject duplicate keys before signing.
+    """
+
+    def pin(value: str | None) -> bool:
+        return isinstance(value, str) and bool(value) and value == value.strip()
+
+    direct = (
+        route.scope == "direct_root"
+        and route.algorithm == route.issuer_algorithm == "pq2025"
+    )
+    scoped = (
+        route.scope == "local_only"
+        and route.algorithm in ("pq2025", "es256")
+        and route.issuer_algorithm in ("pq2025", "mldsa87-ecdsa-p384-sha512")
+    )
+    if not (
+        (direct or scoped)
+        and pin(route.kid)
+        and pin(route.jacs_id)
+        and pin(route.card_uri)
+        and route.card_uri.startswith("https://")
+    ):
+        raise ValueError("invalid A2A card route")
+    if not isinstance(template_json, str):
+        raise TypeError("expected an A2A card JSON string")
+    signed = await call_tool("jacs_a2a_sign", {"card": template_json})
+    card = json.loads(signed)
+    signatures = card.get("signatures") if isinstance(card, dict) else None
+    if not (
+        isinstance(signatures, list)
+        and len(signatures) == 1
+        and isinstance(signatures[0], dict)
+        and len(signatures[0]) == 2
+        and all(
+            isinstance(signatures[0].get(k), str) and signatures[0][k]
+            for k in ("protected", "signature")
+        )
+    ):
+        raise ValueError("invalid JACS A2A signed card")
+
+    capabilities = card.get("capabilities")
+    extensions = (
+        capabilities.get("extensions") if isinstance(capabilities, dict) else None
+    )
+    extension = extensions[0] if isinstance(extensions, list) and extensions else None
+    params = extension.get("params") if isinstance(extension, dict) else None
+    expected_uri = "urn:jacs:provenance-v1" if direct else "urn:jacs:a2a-scoped-v1"
+    key_field = "jacsRootKid" if direct else "jacsScopedKid"
+
+    evidence = json.loads(await call_tool("jacs_a2a_verify", {"card": signed}))
+    jwk = evidence.get("jwk") if isinstance(evidence, dict) else None
+    if route.algorithm == "pq2025":
+        expected = {"alg": "ML-DSA-87", "kty": "AKP", "use": "sig"}
+        fields = {"kid", "pub"}
+    else:
+        expected = {"alg": "ES256", "kty": "EC", "crv": "P-256", "use": "sig"}
+        fields = {"kid", "x", "y"}
+    if not (
+        isinstance(jwk, dict)
+        and set(jwk) == expected.keys() | fields
+        and all(jwk[k] == v for k, v in expected.items())
+        and all(isinstance(jwk[k], str) and jwk[k] for k in fields)
+        and evidence.get("valid") is True
+        and evidence.get("cardUri") == route.card_uri
+        and evidence.get("scope") == route.scope
+        and evidence.get("algorithm") == route.algorithm
+        and evidence.get("freshness") == "unchecked"
+        and evidence.get("kid") == jwk["kid"]
+        and route.kid == jwk["kid"]
+        and (direct or evidence.get("issuerAlgorithm") == route.issuer_algorithm)
+        and isinstance(params, dict)
+        and extension.get("uri") == expected_uri
+        and params.get("jacsId") == route.jacs_id
+        and params.get(key_field) == jwk["kid"]
+    ):
+        raise ValueError("JACS A2A verification did not match the selected route")
+    return SignedA2ACard(signed, json.dumps({"keys": [jwk]}))
 
 
 def _get_integration_class() -> type:
@@ -115,6 +224,7 @@ def generate_well_known_documents(
     agent_data: dict[str, Any],
     trust_policy: str = "verified",
 ) -> Any:
+    """Legacy discovery. Use sign_agent_card_v1 for JACS protocol keys."""
     integration = get_a2a_integration(client, trust_policy=trust_policy)
     return integration.generate_well_known_documents(
         agent_card,
@@ -378,6 +488,9 @@ def on_mediated_benchmark_job(
 
 def __getattr__(name: str) -> Any:
     """Lazy passthrough so stable `jacs.a2a` symbols are reachable via `haiai.a2a`."""
+    # A from-import probes __path__ before looking up our own MCP helpers.
+    if name.startswith("__"):
+        raise AttributeError(name)
     module = load_optional_module(
         "jacs.a2a",
         feature="A2A integration",
@@ -390,6 +503,9 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "A2ACardRoute",
+    "SignedA2ACard",
+    "sign_agent_card_v1",
     "get_a2a_integration",
     "quickstart_a2a",
     "export_agent_card",

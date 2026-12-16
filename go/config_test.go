@@ -269,3 +269,154 @@ func TestResolvePrivateKeyPasswordFailsOnSymlinkFile(t *testing.T) {
 		t.Fatalf("expected symlink rejection error, got: %v", err)
 	}
 }
+
+func TestCanonicalJacsConfigAfterProvisioning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jacs.config.json")
+	for _, test := range []struct {
+		identity string
+		valid    bool
+	}{
+		{"agent:v1", true}, {"agent:", false}, {":v1", false}, {"agent:v1:other", false},
+		{" agent:v1", false}, {"agent :v1", false}, {"agent: v1", false}, {"agent:v1 ", false},
+	} {
+		data, _ := json.Marshal(map[string]string{
+			"jacs_agent_id_and_version": test.identity,
+			"jacs_agent_key_algorithm":  HybridAlgorithm, "jacs_key_directory": "./keys",
+		})
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(path)
+		if !test.valid {
+			if err == nil {
+				t.Fatalf("accepted invalid identity %q", test.identity)
+			}
+			continue
+		}
+		if err != nil || cfg.JacsID != "agent" || cfg.JacsAgentVersion != "v1" || cfg.JacsKeyDir != filepath.Join(dir, "keys") {
+			t.Fatalf("unexpected canonical config %#v, %v", cfg, err)
+		}
+		t.Setenv(envConfigPath, path)
+		cl, err := NewClient(WithFFIClient(&mockFFIClient{}))
+		if err != nil || cl.JacsID() != "agent" {
+			t.Fatalf("canonical identity was not discovered: %v", err)
+		}
+	}
+}
+
+func TestConfigDocumentIDIsNotAgentID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jacs.config.json")
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"jacsType":"config","jacsId":"config-id","jacsVersion":"config-v",
+		"jacs_agent_id_and_version":"agent:agent-v","jacs_key_directory":"keys"}`)
+	cfg, err := LoadConfig(path)
+	if err != nil || cfg.JacsID != "agent" || cfg.JacsAgentVersion != "agent-v" {
+		t.Fatalf("did not select the referenced agent: %#v, %v", cfg, err)
+	}
+	for _, bad := range []string{
+		`{"jacsType":"agent","jacsId":"other"}`,
+		`{"jacsType":null,"jacsId":"other"}`,
+		`{"jacsId":"other","jacs_key_directory":null}`,
+		`{"jacsId":"other","jacs_agent_id_and_version":null}`,
+		`{"jacsAgentVersion":"other","jacs_agent_id_and_version":"agent:v","jacs_key_directory":"keys"}`,
+		`{"jacsKeyDir":"other","jacs_agent_id_and_version":"agent:v","jacs_key_directory":"keys"}`,
+		`{"jacsType":"config","jacsId":"config-id"}`,
+		`{"jacsType":"config","jacsId":"config-id","jacs_agent_id_and_version":null,"jacs_key_directory":"keys"}`,
+		`{"jacsType":"agent","jacsId":"agent","jacs_agent_id_and_version":"agent:v","jacs_key_directory":"keys"}`,
+		`{"jacsId":"other","jacs_agent_id_and_version":"agent:v","jacs_key_directory":"keys"}`,
+	} {
+		write(bad)
+		if _, err := LoadConfig(path); err == nil {
+			t.Fatalf("accepted invalid config %s", bad)
+		}
+	}
+}
+
+func usePrivateConfigDirectory(t *testing.T) {
+	t.Helper()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(orig); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestBrokenLocalConfigDoesNotChooseHomeIdentity(t *testing.T) {
+	t.Setenv(envConfigPath, "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := os.Mkdir(filepath.Join(home, ".jacs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".jacs", "jacs.config.json"), []byte(`{"jacsId":"home-agent"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	usePrivateConfigDirectory(t)
+	if cfg, err := DiscoverConfig(); err != nil || cfg.JacsID != "home-agent" {
+		t.Fatalf("expected home agent when local file is absent: %v", err)
+	}
+	if err := os.WriteFile("jacs.config.json", []byte(`{"jacsType":"config","jacsId":"document"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverConfig(); err == nil {
+		t.Fatal("selected a signer despite invalid local config")
+	}
+	if err := os.Remove("jacs.config.json"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing.json", "jacs.config.json"); err == nil {
+		if _, err := DiscoverConfig(); err == nil {
+			t.Fatal("selected a signer despite a dangling local config")
+		}
+		if err := os.Remove("jacs.config.json"); err != nil {
+			t.Fatal(err)
+		}
+	} else if runtime.GOOS != "windows" {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".jacs", "jacs.config.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverConfig(); err == nil || err.(*Error).Kind != ErrConfigInvalid {
+		t.Fatalf("expected invalid home config, got %v", err)
+	}
+}
+
+func TestCanonicalKeyPathsResolveOnce(t *testing.T) {
+	usePrivateConfigDirectory(t)
+	if err := os.Mkdir("sub", 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.Abs("sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join("sub", "jacs.config.json")
+	if err := os.WriteFile(path, []byte(`{"jacs_agent_id_and_version":"agent:v","jacs_key_directory":"./keys","jacsKeyDir":"keys"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.JacsKeyDir != filepath.Join(dir, "keys") ||
+		ResolveKeyPath(cfg, path) != filepath.Join(dir, "keys", "agent_private_key.pem") ||
+		ResolvePublicKeyPath(cfg, path) != filepath.Join(dir, "keys", "agent_public_key.pem") {
+		t.Fatal("key directory must resolve exactly once relative to the config")
+	}
+}

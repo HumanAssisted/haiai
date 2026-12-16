@@ -59,10 +59,11 @@ pub mod validation;
 pub mod verify;
 
 pub use a2a::{
-    A2AAgentCapabilities, A2AAgentCard, A2AAgentExtension, A2AAgentInterface, A2AAgentSkill,
-    A2AArtifactSignature, A2AArtifactVerificationResult, A2AChainEntry, A2AChainOfCustody,
-    A2AIntegration, A2AMediatedJobOptions, A2ATrustAssessment, A2ATrustPolicy, A2AWrappedArtifact,
-    A2A_JACS_EXTENSION_URI, A2A_PROTOCOL_VERSION_04, A2A_PROTOCOL_VERSION_10,
+    sign_agent_card_v1, A2AAgentCapabilities, A2AAgentCard, A2AAgentExtension, A2AAgentInterface,
+    A2AAgentSkill, A2AArtifactSignature, A2AArtifactVerificationResult, A2ACardRoute,
+    A2AChainEntry, A2AChainOfCustody, A2AIntegration, A2AMediatedJobOptions, A2ATrustAssessment,
+    A2ATrustPolicy, A2AWrappedArtifact, SignedA2ACard, A2A_JACS_EXTENSION_URI,
+    A2A_PROTOCOL_VERSION_04, A2A_PROTOCOL_VERSION_10,
 };
 #[cfg(feature = "jacs-crate")]
 pub use agent::{Agent, EmailNamespace};

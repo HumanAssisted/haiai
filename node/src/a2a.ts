@@ -7,6 +7,80 @@ type AnyModule = Record<string, unknown>;
 
 export type A2ATrustPolicy = 'open' | 'verified' | 'strict';
 
+/** Independent expectations for a trusted, host-pinned jacs a2a mcp session. */
+export type A2ACardRoute = { cardUri: string; jacsId: string; kid: string } & (
+  | { scope: 'direct_root'; algorithm: 'pq2025'; issuerAlgorithm: 'pq2025' }
+  | { scope: 'local_only'; algorithm: 'pq2025' | 'es256'; issuerAlgorithm: 'pq2025' | 'mldsa87-ecdsa-p384-sha512' }
+);
+
+function parseCardResult(raw: string): Record<string, any> {
+  try {
+    if (typeof raw === 'string') {
+      const result = JSON.parse(raw);
+      if (result && typeof result === 'object' && !Array.isArray(result)) return result;
+    }
+  } catch {
+    // JSON.parse errors can echo untrusted tool content.
+  }
+  throw new JacsModuleError('invalid JACS A2A tool response');
+}
+
+/** Exact Agent Card and public JWKS JSON. Local checks do not prove freshness. */
+export interface SignedA2ACard {
+  cardJson: string;
+  jwksJson: string;
+}
+
+/**
+ * Sign and locally verify an A2A 1.0 template in one trusted session. Return
+ * the sole text result from callTool and throw on MCP errors. Pass raw JSON
+ * so JACS can reject duplicate keys before signing.
+ */
+export async function signAgentCardV1(
+  templateJson: string,
+  route: A2ACardRoute,
+  callTool: (name: string, args: { card: string }) => Promise<string>,
+): Promise<SignedA2ACard> {
+  const { cardUri, scope, algorithm, kid, jacsId, issuerAlgorithm } = route;
+  const pin = (value: unknown) => typeof value === 'string' && value.length > 0 && value.trim() === value;
+  const direct = scope === 'direct_root' && algorithm === 'pq2025' && issuerAlgorithm === 'pq2025'
+    && pin(kid);
+  const scoped = scope === 'local_only' && (algorithm === 'pq2025' || algorithm === 'es256')
+    && (issuerAlgorithm === 'pq2025' || issuerAlgorithm === 'mldsa87-ecdsa-p384-sha512') && pin(kid);
+  if (!(direct || scoped) || !pin(jacsId) || !pin(cardUri) || !cardUri.startsWith('https://')) {
+    throw new JacsModuleError('invalid A2A card route');
+  }
+  if (typeof templateJson !== 'string') throw new TypeError('expected an A2A card JSON string');
+  const cardJson = await callTool('jacs_a2a_sign', { card: templateJson });
+  const card = parseCardResult(cardJson);
+  const { signatures } = card;
+  const extension = card.capabilities?.extensions?.[0];
+  const keyField = direct ? 'jacsRootKid' : 'jacsScopedKid';
+  const text = (value: unknown) => typeof value === 'string' && value.length > 0;
+  if (!Array.isArray(signatures) || signatures.length !== 1
+    || !text(signatures[0]?.protected) || !text(signatures[0]?.signature) || Object.keys(signatures[0]).length !== 2) {
+    throw new JacsModuleError('invalid JACS A2A signed card');
+  }
+
+  const evidence = parseCardResult(await callTool('jacs_a2a_verify', { card: cardJson }));
+  const jwk = evidence?.jwk;
+  // Exact field sets keep private or unrecognized members out of discovery.
+  const publicKey = jwk && (algorithm === 'pq2025'
+    ? Object.keys(jwk).length === 5 && jwk.kty === 'AKP' && jwk.alg === 'ML-DSA-87' && text(jwk.pub)
+    : Object.keys(jwk).length === 7 && jwk.kty === 'EC' && jwk.alg === 'ES256'
+      && jwk.crv === 'P-256' && text(jwk.x) && text(jwk.y));
+  if (!publicKey || evidence.valid !== true || evidence.cardUri !== cardUri
+    || evidence.scope !== scope || evidence.algorithm !== algorithm
+    || evidence.freshness !== 'unchecked' || !text(jwk.kid) || jwk.use !== 'sig'
+    || extension?.uri !== (direct ? 'urn:jacs:provenance-v1' : 'urn:jacs:a2a-scoped-v1')
+    || extension?.params?.jacsId !== jacsId || extension.params[keyField] !== jwk.kid
+    || (scoped && evidence.issuerAlgorithm !== issuerAlgorithm)
+    || evidence.kid !== jwk.kid || jwk.kid !== kid) {
+    throw new JacsModuleError('JACS A2A verification did not match the selected route');
+  }
+  return { cardJson, jwksJson: JSON.stringify({ keys: [jwk] }) };
+}
+
 export interface GetA2AIntegrationOptions {
   trustPolicy?: A2ATrustPolicy;
 }
@@ -254,6 +328,7 @@ export async function createChainOfCustody(
   return callIntegrationMethod(integration, 'createChainOfCustody', [artifacts]);
 }
 
+/** Legacy discovery. Use signAgentCardV1 for JACS protocol keys. */
 export async function generateWellKnownDocuments(
   jacsClient: unknown,
   agentCard: unknown,

@@ -613,6 +613,17 @@ impl HaiClientWrapper {
         Ok(client.verify_a2a_artifact(wrapped_json)?)
     }
 
+    /// Export paired enrollment fields without reading another config or key file.
+    pub async fn export_registration_identity(&self) -> HaiBindingResult<String> {
+        let client = self.inner.read().await;
+        let (agent_json, public_key_pem) = client.jacs_provider().export_registration_identity()?;
+        Ok(serde_json::json!({
+            "agent_json": agent_json,
+            "public_key_pem": public_key_pem,
+        })
+        .to_string())
+    }
+
     /// Export the agent JSON.
     pub async fn export_agent_json(&self) -> HaiBindingResult<String> {
         let client = self.inner.read().await;
@@ -654,14 +665,21 @@ impl HaiClientWrapper {
             .and_then(|v| v.as_str())
             .ok_or_else(|| HaiBindingError::new(ErrorKind::InvalidArgument, "missing password"))?;
 
-        // Build CreateAgentOptions
+        // Do not silently default a malformed, explicit algorithm selection.
+        let algorithm = match v.get("algorithm") {
+            None => None,
+            Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+            Some(_) => {
+                return Err(HaiBindingError::new(
+                    ErrorKind::InvalidArgument,
+                    "algorithm must be a non-empty string",
+                ));
+            }
+        };
         let create_opts = haiai::types::CreateAgentOptions {
             name: agent_name.to_string(),
             password: password.to_string(),
-            algorithm: v
-                .get("algorithm")
-                .and_then(|v| v.as_str())
-                .map(String::from),
+            algorithm,
             data_directory: v
                 .get("data_directory")
                 .and_then(|v| v.as_str())
@@ -690,22 +708,13 @@ impl HaiClientWrapper {
             })?;
 
         // Step 2: Load the newly created agent
-        let config_path = Path::new(&create_result.config_path);
-        let provider =
-            LocalJacsProvider::from_config_path(Some(config_path), None).map_err(|e| {
+        let provider = LocalJacsProvider::from_created_agent(&create_result, password, None)
+            .map_err(|e| {
                 HaiBindingError::new(ErrorKind::Generic, format!("failed to load new agent: {e}"))
             })?;
 
-        // Step 3: Read the public key for registration.
-        // Read as raw bytes and normalize to PEM — JACS may write DER (binary)
-        // or PEM depending on the algorithm.
-        let pub_key_bytes = std::fs::read(&create_result.public_key_path).map_err(|e| {
-            HaiBindingError::new(
-                ErrorKind::Generic,
-                format!("failed to read public key: {e}"),
-            )
-        })?;
-        let pub_key_pem = haiai::key_format::normalize_public_key_pem(&pub_key_bytes);
+        // Step 3: Export JACS's public key representation from the same signer.
+        let pub_key_pem = provider.public_key_pem()?;
 
         // Step 4: Get the agent JSON from the provider
         let agent_json = provider.export_agent_json().map_err(|e| {
@@ -3518,6 +3527,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_new_agent_rejects_malformed_algorithm_before_provisioning() {
+        let wrapper =
+            HaiClientWrapper::from_config_json_auto(r#"{"jacs_id":"bootstrap"}"#).unwrap();
+        for algorithm in [
+            serde_json::json!(false),
+            serde_json::json!("  "),
+            Value::Null,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let error = wrapper.register_new_agent(&serde_json::json!({
+                "agent_name": "malformed-suite", "password": "synthetic-registration-password",
+                "algorithm": algorithm, "config_path": dir.path().join("jacs.config.json"),
+                "key_directory": dir.path().join("keys"), "data_directory": dir.path().join("data"),
+            }).to_string()).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(dir.path().read_dir().unwrap().next().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn register_new_agent_rejects_invalid_json() {
         let config = r#"{"jacs_id": "reg-test"}"#;
         let wrapper = HaiClientWrapper::from_config_json_auto(config).unwrap();
@@ -3737,8 +3766,8 @@ mod tests {
         let summary = val.get("summary").unwrap();
         // 55 base + 11 agreement + 26 jacs_document_store methods = 92 async methods.
         assert_eq!(summary["async_methods"].as_u64(), Some(92));
-        // Includes the context-aware request-auth delegation method.
-        assert_eq!(summary["total_public_methods"].as_u64(), Some(120));
+        // Includes context-aware request auth and the paired enrollment export.
+        assert_eq!(summary["total_public_methods"].as_u64(), Some(121));
     }
 
     #[tokio::test]
@@ -4071,7 +4100,8 @@ mod tests {
             let fixture: Value = serde_json::from_str(include_str!("../../../fixtures/init_contract.json")).unwrap();
             // The ordinary FFI test covers every outcome; these two exercise the
             // real creation/registration merge with and without an assigned email.
-            for case in &fixture["registration_outcomes"]["cases"].as_array().unwrap()[..2] {
+            for (case, algorithm) in fixture["registration_outcomes"]["cases"].as_array().unwrap()[..2]
+                .iter().zip(["ring-Ed25519", haiai::HYBRID_ALGORITHM]) {
                 let dir = tempfile::tempdir().unwrap();
                 let directory = dir.path().canonicalize().unwrap();
                 let config_path = directory.join("existing-config.json");
@@ -4083,12 +4113,13 @@ mod tests {
                 let wrapper = HaiClientWrapper::from_config_json_auto(r#"{"jacs_id":"bootstrap"}"#).unwrap();
                 let result = wrapper.register_new_agent(&serde_json::json!({
                     "agent_name": "requested-agent", "password": "synthetic-registration-password",
-                    "algorithm": "ring-Ed25519", "base_url": server.base_url(),
+                    "algorithm": algorithm, "base_url": server.base_url(),
                     "key_directory": directory.join("keys"), "data_directory": directory.join("data"),
                     "config_path": config_path,
                     "registration_key": fixture["existing_identity_register"]["cases"][0]["request"]["registration_key"],
                 }).to_string()).await.expect("bootstrap result");
                 let data: Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(data["algorithm"], algorithm);
                 assert_eq!(data["registration_status"], case["expected_status"]);
                 assert_eq!(data["email"], case["expected_email"]);
                 assert_eq!(data["config_path"], config_path.to_string_lossy().as_ref());

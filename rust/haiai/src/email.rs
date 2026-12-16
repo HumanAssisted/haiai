@@ -5,13 +5,13 @@
 //! verification, and identity binding -- without duplicating any MIME parsing
 //! or cryptography (those live in JACS).
 
-use base64::Engine;
+pub(crate) use crate::key_format::extract_public_key_bytes;
 
 use crate::error::{HaiError, Result};
 use crate::types::KeyRegistryResponse;
 use crate::types::{ChainEntry, EmailVerificationResultV2, FieldResult, FieldStatus};
 
-use jacs::simple::{CreateAgentParams, SimpleAgent};
+use jacs::simple::SimpleAgent;
 
 // Re-export JACS email types for consumer convenience.
 pub use jacs::email::{
@@ -386,40 +386,12 @@ async fn verify_parent_chain_entries(
 ///
 /// The agent's own key material is not used during `verify_with_key` or
 /// `verify_email_document` -- only the caller-supplied public key matters.
-/// We create a lightweight Ed25519 agent in a temp directory to satisfy
-/// the JACS infrastructure requirements (schema loading, document parsing).
+/// Keep schema loading and document parsing in memory. A verifier has no
+/// reason to persist an identity or mint a compatibility key.
 fn create_verification_agent() -> Result<SimpleAgent> {
-    let tmp = tempfile::tempdir().map_err(|e| {
-        HaiError::Provider(format!(
-            "Failed to create temp directory for verification agent: {e}"
-        ))
-    })?;
-    let tmp_path = tmp.path().canonicalize().map_err(|e| {
-        HaiError::Provider(format!(
-            "Failed to canonicalize verification agent temp directory: {e}"
-        ))
-    })?;
-    let tmp_path = tmp_path.to_string_lossy().to_string();
-
-    let params = CreateAgentParams::builder()
-        .name("hai-verifier")
-        .password("hai-verify-ephemeral")
-        .algorithm("ring-Ed25519")
-        .data_directory(&format!("{}/jacs_data", tmp_path))
-        .key_directory(&format!("{}/jacs_keys", tmp_path))
-        .config_path(&format!("{}/jacs.config.json", tmp_path))
-        .build();
-
-    let _config_env_lock = crate::jacs_local::lock_jacs_config_env();
-    let (agent, _info) = SimpleAgent::create_with_params(params)
-        .map_err(|e| HaiError::Provider(format!("Failed to create verification agent: {e}")))?;
-
-    // Keep the temp directory alive for the agent's lifetime by leaking it.
-    // The OS will reclaim it when the process exits. This avoids the temp dir
-    // being deleted while the agent still references files in it.
-    std::mem::forget(tmp);
-
-    Ok(agent)
+    SimpleAgent::ephemeral(Some("ring-Ed25519"))
+        .map(|(agent, _)| agent)
+        .map_err(|e| HaiError::Provider(format!("Failed to create verification agent: {e}")))
 }
 
 /// Fetch the public key and metadata from the HAI registry for a given email.
@@ -570,45 +542,6 @@ fn extract_domain(email: &str) -> String {
         .to_string()
 }
 
-/// Extract public key bytes from a PEM-encoded public key.
-///
-/// Detects the algorithm from the SPKI DER structure:
-/// - Ed25519 (OID 1.3.101.112): extracts the 32-byte raw public key
-/// - Everything else (for example, PQ2025): returns the full DER-encoded SubjectPublicKeyInfo
-///
-/// The JACS `SimpleAgent::verify_with_key()` handles per-algorithm format
-/// conversion internally, so callers can pass these bytes directly.
-pub(crate) fn extract_public_key_bytes(pem: &str) -> Result<Vec<u8>> {
-    let pem_lines: Vec<&str> = pem.lines().filter(|l| !l.starts_with("-----")).collect();
-    let der_bytes = base64::engine::general_purpose::STANDARD
-        .decode(pem_lines.join(""))
-        .map_err(|e| HaiError::Provider(format!("Invalid PEM encoding: {e}")))?;
-
-    if der_bytes.len() < 12 {
-        return Err(HaiError::Provider("Public key DER too short".into()));
-    }
-
-    // Detect Ed25519 by looking for OID 1.3.101.112 (hex: 06 03 2b 65 70)
-    // in the SPKI AlgorithmIdentifier.
-    let ed25519_oid: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
-    let is_ed25519 = der_bytes
-        .windows(ed25519_oid.len())
-        .any(|w| w == ed25519_oid);
-
-    if is_ed25519 {
-        // Ed25519 SPKI: the last 32 bytes are the raw public key
-        if der_bytes.len() < 32 {
-            return Err(HaiError::Provider(
-                "Ed25519 DER too short for 32-byte key".into(),
-            ));
-        }
-        Ok(der_bytes[der_bytes.len() - 32..].to_vec())
-    } else {
-        // Non-Ed25519 algorithms: return full DER for the JACS verifier
-        Ok(der_bytes)
-    }
-}
-
 /// Check if two algorithm names refer to the same algorithm.
 ///
 /// Uses JACS's `normalize_algorithm` for consistent normalization across the stack.
@@ -720,7 +653,24 @@ mod tests {
 
     // -- Tests that use JACS email functions with SimpleAgent --
 
-    use super::{CreateAgentParams, SimpleAgent};
+    use jacs::simple::CreateAgentParams;
+
+    #[test]
+    fn verification_agent_accepts_registered_hybrid_spki() {
+        let (signer, _) = SimpleAgent::ephemeral(Some(crate::HYBRID_ALGORITHM)).unwrap();
+        let signed = signer
+            .sign_message(&serde_json::json!({"content": "hybrid"}))
+            .unwrap();
+        let raw = extract_public_key_bytes(&signer.get_public_key_pem().unwrap()).unwrap();
+        assert_eq!(raw, signer.get_public_key().unwrap());
+        assert!(
+            create_verification_agent()
+                .unwrap()
+                .verify_with_key(&signed.raw, raw)
+                .unwrap()
+                .valid
+        );
+    }
 
     struct EmailEnvGuard {
         _guard: std::sync::MutexGuard<'static, ()>,

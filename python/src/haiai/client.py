@@ -24,7 +24,10 @@ from typing import Any, Iterator, Optional, Union
 from haiai import _client_shared
 from haiai._ffi_adapter import FFIAdapter
 from haiai._sse import flatten_benchmark_job
-from haiai.signing import canonicalize_json, create_agent_document
+from haiai.signing import (
+    canonicalize_json,
+    create_agent_document as create_agent_document,
+)
 from haiai.errors import (
     HaiAuthError,
     HaiConnectionError,
@@ -71,6 +74,8 @@ logger = logging.getLogger("haiai.client")
 
 # Default HAI API base URL. Override with HAI_URL or HAI_API_URL env vars.
 DEFAULT_BASE_URL = "https://hai.ai"
+# Explicit JACS identity requiring both ML-DSA-87 and ECDSA P-384 (RFC 10073).
+HYBRID_ALGORITHM = "mldsa87-ecdsa-p384-sha512"
 
 # Verify link constants (HAI / public verification URLs)
 MAX_VERIFY_URL_LEN = 2048
@@ -550,19 +555,9 @@ class HaiClient:
 
         # Build agent_json from config if not provided
         if agent_json is None:
-            from haiai.config import get_agent
-
-            agent = get_agent()
-            # Get public key PEM from the agent's key files
-            pub_pem = _read_public_key_pem(cfg)
-            agent_doc = create_agent_document(
-                agent=agent,
-                name=cfg.name,
-                version=cfg.version,
+            agent_json, public_key = _client_shared.registration_material(
+                cfg, public_key
             )
-            agent_json = json.dumps(agent_doc, indent=2)
-            if public_key is None:
-                public_key = pub_pem
 
         payload: dict[str, Any] = {"agent_json": agent_json}
         if is_mediator is not None:
@@ -615,7 +610,7 @@ class HaiClient:
         hai_url: Optional[str] = None,
         register_with_hai: bool = True,
         config_path: Optional[str] = None,
-        algorithm: str = "pq2025",
+        algorithm: Optional[str] = None,
     ) -> RotationResult:
         """Rotate the agent's cryptographic keys.
 
@@ -634,8 +629,8 @@ class HaiClient:
                 does NOT rollback the local rotation.
             config_path: Path to jacs.config.json. Defaults to the path
                 used by ``config.load()`` (or ``./jacs.config.json``).
-            algorithm: Signing algorithm for the new key (default
-                ``"pq2025"``). Pass ``"ring-Ed25519"`` for Ed25519.
+            algorithm: Defaults to ``"pq2025"`` for legacy identities and
+                preserves an existing hybrid identity. JACS rejects downgrades.
 
         Returns:
             RotationResult with old/new versions, public key hash, and
@@ -647,14 +642,19 @@ class HaiClient:
                 registration is reported as ``registered_with_hai=False``;
                 the new local key remains usable.
         """
-        cfg, loaded_path = _client_shared.rotation_config(config_path)
+        cfg, loaded_path, target = _client_shared.rotation_config(
+            config_path, algorithm
+        )
         ffi = self._get_ffi()
         _client_shared.validate_rotation_client(
             cfg, ffi.jacs_id(), hai_url, ffi.base_url()
         )
         try:
             rotation = ffi.rotate_keys(
-                {"register_with_hai": register_with_hai, "algorithm": algorithm}
+                {
+                    "register_with_hai": register_with_hai,
+                    "algorithm": target,
+                }
             )
         except Exception as exc:
             raise HaiAuthError(f"Key rotation failed: {exc}") from exc
@@ -1346,7 +1346,9 @@ class HaiClient:
         ``robust=True`` scans the LSB channel when metadata is absent.
         """
         ffi = self._get_ffi()
-        data = ffi.extract_media_signature(path, {"raw_payload": raw_payload, "robust": robust})
+        data = ffi.extract_media_signature(
+            path, {"raw_payload": raw_payload, "robust": robust}
+        )
         return ExtractMediaSignatureResult(
             present=bool(data.get("present", False)),
             payload=data.get("payload"),
@@ -2582,7 +2584,7 @@ def rotate_keys(
     hai_url: Optional[str] = None,
     register_with_hai: bool = True,
     config_path: Optional[str] = None,
-    algorithm: str = "pq2025",
+    algorithm: Optional[str] = None,
 ) -> RotationResult:
     """Rotate the agent's cryptographic keys."""
     return _get_client().rotate_keys(
@@ -2751,6 +2753,9 @@ def register_new_agent(
 ) -> RegistrationResult:
     """Generate a keypair, self-sign, register with HAI, and save config.
 
+    Set ``algorithm=haiai.HYBRID_ALGORITHM`` to opt into a composite identity.
+    Omission preserves the ``pq2025`` default.
+
     Delegates entirely to the Rust FFI binding which handles keygen, doc
     creation, signing, and the HTTP registration call.
     """
@@ -2766,6 +2771,13 @@ def register_new_agent(
 
     kd = Path(key_dir).expanduser() if key_dir else (Path.home() / ".jacs" / "keys")
     data_dir = kd.parent / "data"
+    _client_shared.validate_identity_reload(
+        Path(config_path).resolve(),
+        algorithm,
+        key_dir=kd,
+        data_dir=data_dir,
+        domain=domain,
+    )
 
     # Build FFI options -- Rust handles keygen, doc creation, signing, and HTTP
     options: dict[str, Any] = {
@@ -2793,15 +2805,35 @@ def register_new_agent(
     jacs_id = str(data.get("jacs_id", ""))
     key_directory = data.get("key_directory", str(kd))
 
-    # Update module state with returned identifiers
-    hai_config._config = hai_config.AgentConfig(
-        name=name,
-        version=version,
-        key_dir=str(Path(key_directory).resolve()),
-        jacs_id=jacs_id,
-    )
+    # Registration has already returned. Never mix the new metadata with
+    # an old signer or let save() treat a signed config as a legacy file.
     global _client
     _client = None
+    hai_config.reset()
+    created_path = data.get("config_path")
+    if created_path:
+        try:
+            resolved = Path(created_path).resolve()
+            if resolved != Path(options["config_path"]):
+                raise HaiAuthError("Unexpected JACS configuration path")
+            hai_config.load(str(resolved))
+            cfg = hai_config.get_config()
+            if (
+                not hai_config._loaded_config_is_canonical
+                or cfg.jacs_id != jacs_id
+                or cfg.version != data.get("version")
+                or cfg.algorithm != data.get("algorithm")
+            ):
+                raise HaiAuthError(
+                    "Registered JACS identity differs from the loaded config"
+                )
+        except Exception as exc:
+            hai_config.reset()
+            raise HaiAuthError(
+                "Registration returned a result, but the new JACS identity could "
+                "not be reloaded. Check the saved config before signing. Do not "
+                "resubmit registration to repair a local load failure."
+            ) from exc
 
     # Print next-step messaging
     if not quiet:

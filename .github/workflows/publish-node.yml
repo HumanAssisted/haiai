@@ -25,6 +25,12 @@ jobs:
     outputs:
       version: ${{ steps.extract.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require released JACS dependencies
+        run: make check-jacs-release-node
       - name: Extract version from tag
         id: extract
         run: |

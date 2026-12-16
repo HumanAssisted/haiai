@@ -101,6 +101,7 @@ func TestRotateKeysDelegatesToFFI(t *testing.T) {
 	}
 
 	_, err := cl.RotateKeys(context.Background(), &RotateKeysOptions{
+		Algorithm:       HybridAlgorithm,
 		RegisterWithHai: boolPtr(false),
 	})
 	if err != nil {
@@ -114,6 +115,9 @@ func TestRotateKeysDelegatesToFFI(t *testing.T) {
 	var opts map[string]interface{}
 	if err := json.Unmarshal([]byte(capturedOpts), &opts); err != nil {
 		t.Fatalf("invalid options JSON: %v", err)
+	}
+	if opts["algorithm"] != HybridAlgorithm {
+		t.Fatalf("missing hybrid rotation selection: %v", opts)
 	}
 	if opts["register_with_hai"] != false {
 		t.Errorf("register_with_hai = %v, want false", opts["register_with_hai"])

@@ -6,7 +6,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 // Client
-export { HaiClient, DEFAULT_BASE_URL, registerNewAgent } from './client.js';
+export { HaiClient, DEFAULT_BASE_URL, HYBRID_ALGORITHM, registerNewAgent } from './client.js';
 
 // Agent (high-level wrapper with agent.email.* namespace)
 export { Agent, EmailNamespace } from './agent.js';
@@ -53,8 +53,9 @@ export type {
   AgentSdkToolWrapperOptions,
 } from './integrations.js';
 
-// A2A integration wrappers (delegates to @hai.ai/jacs/a2a)
+// A2A integration wrappers (portable JACS MCP and @hai.ai/jacs/a2a)
 export {
+  signAgentCardV1,
   getA2AIntegration,
   quickstartA2A,
   exportAgentCard,
@@ -69,6 +70,8 @@ export {
   onMediatedBenchmarkJob,
 } from './a2a.js';
 export type {
+  A2ACardRoute,
+  SignedA2ACard,
   A2ATrustPolicy,
   GetA2AIntegrationOptions,
   QuickstartA2AOptions,

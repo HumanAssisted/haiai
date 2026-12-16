@@ -1643,6 +1643,23 @@ impl HaiClient {
             .map_err(to_py_err)
     }
 
+    fn export_registration_identity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .export_registration_identity()
+                .await
+                .map_err(to_py_err)
+        })
+    }
+
+    fn export_registration_identity_sync(&self, py: Python) -> PyResult<String> {
+        check_not_async()?;
+        let client = self.inner.clone();
+        py.detach(|| RT.block_on(async { client.export_registration_identity().await }))
+            .map_err(to_py_err)
+    }
+
     fn export_agent_json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

@@ -89,6 +89,43 @@ def test_existing_identity_registration(
             pytest.fail("registration key was disclosed in output")
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_canonical_registration_reuses_loaded_identity(
+    loaded_config, monkeypatch, asynchronous
+):
+    from haiai import HYBRID_ALGORITHM, config
+
+    cfg = config.get_config()
+    monkeypatch.setattr(cfg, "algorithm", HYBRID_ALGORITHM)
+    monkeypatch.setattr(config, "_loaded_config_is_canonical", True)
+    signed = json.dumps({"jacsId": cfg.jacs_id, "jacsVersion": cfg.version})
+
+    class LoadedAgent:
+        def export_agent(self):
+            return signed
+
+        def get_public_key_pem(self):
+            return "JACS hybrid public key"
+
+    monkeypatch.setattr(config, "_native_agent", LoadedAgent())
+    client = AsyncHaiClient() if asynchronous else HaiClient()
+    preview = client.register("https://hai.example", preview=True)
+    if asynchronous:
+        preview = asyncio.run(preview)
+    assert json.loads(preview.payload_json) == {
+        "agent_json": signed,
+        "public_key_pem": "JACS hybrid public key",
+    }
+    from haiai.errors import HaiAuthError
+
+    with pytest.raises(HaiAuthError, match="loaded JACS key"):
+        preview = client.register(
+            "https://hai.example", public_key="another key", preview=True
+        )
+        if asynchronous:
+            asyncio.run(preview)
+
+
 OUTCOMES = json.loads(
     (Path(__file__).resolve().parents[2] / "fixtures/init_contract.json").read_text()
 )["registration_outcomes"]

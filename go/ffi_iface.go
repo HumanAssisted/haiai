@@ -2,6 +2,14 @@ package haiai
 
 import "encoding/json"
 
+// FFIRegistrationClient extends FFIClient with the native signer's paired
+// registration export. Existing custom clients can continue to provide
+// explicit registration material through the original FFIClient interface.
+type FFIRegistrationClient interface {
+	FFIClient
+	ExportRegistrationIdentity() (json.RawMessage, error)
+}
+
 // FFIClient defines the interface for the Rust FFI layer.
 // This is satisfied by ffi.Client (CGo) and by test mocks.
 // Every method returns either json.RawMessage (the "ok" payload) or an error.
