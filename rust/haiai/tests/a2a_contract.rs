@@ -128,11 +128,7 @@ async fn portable_cards_pin_the_session_and_publish_only_verified_public_keys() 
                 kid: Some(" padded "),
                 ..route
             },
-            A2ACardRoute {
-                kid: None,
-                scope: "local_only",
-                ..route
-            },
+            A2ACardRoute { kid: None, ..route },
         ] {
             assert!(sign_agent_card_v1(&template, missing, |_, _| async {
                 panic!("unexpected signing")

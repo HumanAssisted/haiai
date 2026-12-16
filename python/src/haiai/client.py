@@ -642,7 +642,9 @@ class HaiClient:
                 registration is reported as ``registered_with_hai=False``;
                 the new local key remains usable.
         """
-        cfg, loaded_path = _client_shared.rotation_config(config_path)
+        cfg, loaded_path, target = _client_shared.rotation_config(
+            config_path, algorithm
+        )
         ffi = self._get_ffi()
         _client_shared.validate_rotation_client(
             cfg, ffi.jacs_id(), hai_url, ffi.base_url()
@@ -651,7 +653,7 @@ class HaiClient:
             rotation = ffi.rotate_keys(
                 {
                     "register_with_hai": register_with_hai,
-                    "algorithm": _client_shared.rotation_algorithm(cfg, algorithm),
+                    "algorithm": target,
                 }
             )
         except Exception as exc:
@@ -2769,6 +2771,9 @@ def register_new_agent(
 
     kd = Path(key_dir).expanduser() if key_dir else (Path.home() / ".jacs" / "keys")
     data_dir = kd.parent / "data"
+    _client_shared.validate_identity_reload(
+        Path(config_path).resolve(), algorithm, key_dir=kd, data_dir=data_dir
+    )
 
     # Build FFI options -- Rust handles keygen, doc creation, signing, and HTTP
     options: dict[str, Any] = {

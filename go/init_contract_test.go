@@ -59,6 +59,74 @@ func (f *registrationCaptureFFI) Register(optionsJSON string) (json.RawMessage, 
 	return f.response, f.err
 }
 
+type registrationSnapshotFFI struct {
+	registrationCaptureFFI
+	document, pem string
+	exportErr     error
+}
+
+func (f *registrationSnapshotFFI) ExportRegistrationIdentity() (json.RawMessage, error) {
+	if f.exportErr != nil {
+		return nil, f.exportErr
+	}
+	return json.Marshal(map[string]string{"agent_json": f.document, "public_key_pem": f.pem})
+}
+
+func (f *registrationSnapshotFFI) RotateKeys(string) (json.RawMessage, error) {
+	return json.Marshal(map[string]string{"jacs_id": "offline", "old_version": "v1", "new_version": "v2"})
+}
+
+func TestRegisterExportsPairedIdentity(t *testing.T) {
+	contract := loadInitContractFixture(t).ExistingIdentityRegister
+	pem := contract.Cases[0].Request["public_key_pem"]
+	doc := func(id, version string) string {
+		b, _ := json.Marshal(map[string]string{"jacsId": id, "jacsVersion": version})
+		return string(b)
+	}
+	provider := &registrationSnapshotFFI{document: doc("offline", "v1"), pem: pem}
+	provider.response = contract.Response
+	client := &Client{ffi: provider, jacsID: "offline", jacsVersion: "v1"}
+	if got, err := client.PublicKeyPEM(); err != nil || got != pem {
+		t.Fatal("public PEM did not match the loaded provider")
+	}
+	ctx := context.Background()
+	enroll := func(opts RegisterOptions) {
+		t.Helper()
+		if _, err := client.Register(ctx, opts); err != nil {
+			t.Fatal(err)
+		}
+		var sent RegisterOptions
+		if err := json.Unmarshal([]byte(provider.payloads[len(provider.payloads)-1]), &sent); err != nil ||
+			sent.AgentJSON != provider.document || sent.PublicKey != pem || sent.OwnerEmail != opts.OwnerEmail ||
+			sent.RegistrationKey != opts.RegistrationKey {
+			t.Fatal("changed registration options or mismatched document and public key")
+		}
+	}
+	enroll(RegisterOptions{OwnerEmail: "owner@example.test", RegistrationKey: "single-use"})
+	reject := func(opts RegisterOptions) {
+		t.Helper()
+		before := len(provider.payloads)
+		if _, err := client.Register(ctx, opts); err == nil || strings.Contains(err.Error(), "sensitive") || len(provider.payloads) != before {
+			t.Fatal("unsafe registration was sent or sensitive information disclosed")
+		}
+	}
+	reject(RegisterOptions{PublicKey: "sensitive"})
+	reject(RegisterOptions{AgentJSON: "   "})
+	provider.document = doc("other", "v1")
+	reject(RegisterOptions{})
+	provider.document = doc("offline", "v1")
+	if _, err := client.RotateKeys(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	reject(RegisterOptions{}) // a stale snapshot must fail after rotation
+	provider.document = doc("offline", "v2")
+	enroll(RegisterOptions{PublicKey: strings.TrimSpace(pem)})
+	provider.pem = ""
+	reject(RegisterOptions{})
+	provider.exportErr = fmt.Errorf("sensitive")
+	reject(RegisterOptions{})
+}
+
 func TestInitContractExistingIdentityRegister(t *testing.T) {
 	contract := loadInitContractFixture(t).ExistingIdentityRegister
 	if len(contract.Cases) == 0 {

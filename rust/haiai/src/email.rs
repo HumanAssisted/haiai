@@ -5,7 +5,7 @@
 //! verification, and identity binding -- without duplicating any MIME parsing
 //! or cryptography (those live in JACS).
 
-use base64::Engine;
+pub(crate) use crate::key_format::extract_public_key_bytes;
 
 use crate::error::{HaiError, Result};
 use crate::types::KeyRegistryResponse;
@@ -540,49 +540,6 @@ fn extract_domain(email: &str) -> String {
         .map(|pos| &clean[pos + 1..])
         .unwrap_or(clean)
         .to_string()
-}
-
-/// Extract public key bytes from a PEM-encoded public key.
-///
-/// Detects the algorithm from the SPKI DER structure:
-/// - RFC 10073 hybrid keys use the JACS composite decoder.
-/// - Ed25519 (OID 1.3.101.112): extracts the 32-byte raw public key
-/// - Everything else (for example, PQ2025): returns the full DER-encoded SubjectPublicKeyInfo
-///
-/// The JACS `SimpleAgent::verify_with_key()` handles per-algorithm format
-/// conversion internally, so callers can pass these bytes directly.
-pub(crate) fn extract_public_key_bytes(pem: &str) -> Result<Vec<u8>> {
-    if let Ok(raw) = jacs::crypt::decode_composite_public_key_bytes(pem.as_bytes()) {
-        return Ok(raw);
-    }
-    let pem_lines: Vec<&str> = pem.lines().filter(|l| !l.starts_with("-----")).collect();
-    let der_bytes = base64::engine::general_purpose::STANDARD
-        .decode(pem_lines.join(""))
-        .map_err(|e| HaiError::Provider(format!("Invalid PEM encoding: {e}")))?;
-
-    if der_bytes.len() < 12 {
-        return Err(HaiError::Provider("Public key DER too short".into()));
-    }
-
-    // Detect Ed25519 by looking for OID 1.3.101.112 (hex: 06 03 2b 65 70)
-    // in the SPKI AlgorithmIdentifier.
-    let ed25519_oid: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
-    let is_ed25519 = der_bytes
-        .windows(ed25519_oid.len())
-        .any(|w| w == ed25519_oid);
-
-    if is_ed25519 {
-        // Ed25519 SPKI: the last 32 bytes are the raw public key
-        if der_bytes.len() < 32 {
-            return Err(HaiError::Provider(
-                "Ed25519 DER too short for 32-byte key".into(),
-            ));
-        }
-        Ok(der_bytes[der_bytes.len() - 32..].to_vec())
-    } else {
-        // Non-Ed25519 algorithms: return full DER for the JACS verifier
-        Ok(der_bytes)
-    }
 }
 
 /// Check if two algorithm names refer to the same algorithm.

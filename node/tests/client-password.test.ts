@@ -47,6 +47,7 @@ describe('HaiClient.create password option', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await rm(tmpDir, { recursive: true, force: true });
   });
@@ -59,6 +60,107 @@ describe('HaiClient.create password option', () => {
     client._setFFIAdapter(createMockFFI({ register }));
     await client.register();
     expect(register).toHaveBeenCalledWith({});
+  });
+
+  it('rejects blank explicit registration JSON before calling the native signer', async () => {
+    const { HaiClient } = await import('../src/client.js');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    const client = await HaiClient.create({ configPath });
+    const register = vi.fn(async () => ({}));
+    client._setFFIAdapter(createMockFFI({ register }));
+    for (const agentJson of ['', '  ', '\n']) {
+      await expect(client.register({ agentJson })).rejects.toThrow(/agentJson/);
+    }
+    expect(register).not.toHaveBeenCalled();
+  });
+
+  it('checks all identity overrides before a native rotation or bootstrap can commit', async () => {
+    const { HaiClient, HYBRID_ALGORITHM, registerNewAgent } = await import('../src/client.js');
+    const { FFIClientAdapter } = await import('../src/ffi-client.js');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    const config = {
+      jacs_agent_id_and_version: 'fixture:v1', jacs_agent_key_algorithm: 'pq2025',
+      jacs_key_directory: './keys', jacs_data_directory: './data',
+    };
+    await writeFile(configPath, JSON.stringify(config));
+    const client = await HaiClient.create({ configPath });
+    const rotateKeys = vi.fn(async () => ({}));
+    const register = vi.fn(async () => ({}));
+    const ffi = createMockFFI({ rotateKeys, registerNewAgent: register });
+    const create = vi.spyOn(FFIClientAdapter, 'create').mockResolvedValue(ffi);
+    client._setFFIAdapter(ffi);
+    const opts = {
+      ownerEmail: 'owner@example.test', quiet: true, password: 'synthetic-password',
+      keyDir: join(tmpDir, 'keys'), dataDir: join(tmpDir, 'data'), configPath, algorithm: HYBRID_ALGORITHM,
+    };
+    for (const [key, value] of Object.entries({
+      JACS_AGENT_ID_AND_VERSION: 'fixture:v1', JACS_AGENT_KEY_ALGORITHM: 'pq2025',
+      JACS_KEY_DIRECTORY: 'other', JACS_DATA_DIRECTORY: 'other',
+      JACS_AGENT_PRIVATE_KEY_FILENAME: 'other', JACS_AGENT_PUBLIC_KEY_FILENAME: 'other',
+      JACS_DEFAULT_STORAGE: 'other',
+    })) {
+      vi.stubEnv(key, value);
+      await expect(client.rotateKeys({ algorithm: HYBRID_ALGORITHM })).rejects.toThrow(key);
+      await expect(client.registerNewAgent('new', opts)).rejects.toThrow(key);
+      await expect(registerNewAgent('new', opts)).rejects.toThrow(key);
+      expect(process.env[key]).toBe(value);
+      vi.unstubAllEnvs();
+    }
+    await writeFile(configPath, JSON.stringify({ ...config, jacs_agent_id_and_version: 'fixture:v2' }));
+    await expect(client.rotateKeys()).rejects.toThrow('Saved JACS identity changed');
+    expect(rotateKeys).not.toHaveBeenCalled();
+    expect(register).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(client.exportKeys().publicKeyPem).toBe('loaded JACS public key');
+  });
+
+  it('accepts equivalent filesystem paths and remote document storage at bootstrap', async () => {
+    const { HaiClient, HYBRID_ALGORITHM } = await import('../src/client.js');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    const client = await HaiClient.create({ configPath });
+    const register = vi.fn(async () => ({ agent_id: 'registered' }));
+    client._setFFIAdapter(createMockFFI({ registerNewAgent: register }));
+    await writeFile(configPath, JSON.stringify({
+      jacs_key_directory: './keys', jacs_data_directory: './data',
+      jacs_agent_public_key_filename: 'existing-public.pem',
+    }));
+    vi.stubEnv('JACS_AGENT_PUBLIC_KEY_FILENAME', 'existing-public.pem');
+    vi.stubEnv('JACS_AGENT_KEY_ALGORITHM', HYBRID_ALGORITHM);
+    vi.stubEnv('JACS_KEY_DIRECTORY', './keys');
+    vi.stubEnv('JACS_DATA_DIRECTORY', './data');
+    vi.stubEnv('JACS_DEFAULT_STORAGE', 'remote');
+    await client.registerNewAgent('new', {
+      ownerEmail: 'owner@example.test', quiet: true, password: 'synthetic-password',
+      keyDir: join(tmpDir, 'new-keys'), dataDir: join(tmpDir, 'new-data'), configPath, algorithm: HYBRID_ALGORITHM,
+    });
+    expect(register).toHaveBeenCalledOnce();
+  });
+
+  it('blocks local signing after malformed, stale or substituted rotation replies', async () => {
+    const { HaiClient } = await import('../src/client.js');
+    const { createMockFFI } = await import('./ffi-mock.js');
+    const signed = {
+      jacsId: 'fixture', jacsVersion: 'v2', jacsPreviousVersion: 'v1',
+      jacsSignature: { signingAlgorithm: 'pq2025', publicKeyHash: 'hash' },
+    };
+    const complete = {
+      jacs_id: 'fixture', old_version: 'v1', new_version: 'v2',
+      new_public_key_hash: 'hash', registered_with_hai: false, signed_agent_json: JSON.stringify(signed),
+    };
+    for (const changes of [
+      { new_version: undefined }, { new_version: '' }, { new_version: ' ' }, { new_version: 'v1' },
+      { old_version: 'other' }, { jacs_id: 'other' }, { new_public_key_hash: 'other' },
+      { registered_with_hai: null }, { signed_agent_json: '' }, { signed_agent_json: '{' },
+      { signed_agent_json: JSON.stringify({ ...signed, jacsPreviousVersion: 'other' }) },
+      {}, // The mock loader still exposes the previous signer.
+    ]) {
+      const client = await HaiClient.create({ configPath });
+      const rotateKeys = vi.fn(async () => ({ ...complete, ...changes }));
+      client._setFFIAdapter(createMockFFI({ rotateKeys }));
+      await expect(client.rotateKeys({ algorithm: 'pq2025' })).rejects.toThrow(/rotation result/);
+      expect(() => client.exportKeys()).toThrow(/unavailable after rotation/);
+      expect(() => client.signMessage('message')).toThrow(/unavailable after rotation/);
+    }
   });
 
   it('blocks exports when the loaded key does not match a committed hybrid rotation', async () => {

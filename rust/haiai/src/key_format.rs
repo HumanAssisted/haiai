@@ -43,6 +43,36 @@ pub fn normalize_public_key_pem(raw: &[u8]) -> String {
     armor_key_data(raw, "PUBLIC KEY")
 }
 
+/// Normalize exactly one trusted PUBLIC KEY block. An OID occurring inside
+/// arbitrary key material is not evidence of an Ed25519 SPKI.
+#[cfg(feature = "jacs-crate")]
+pub(crate) fn extract_public_key_bytes(pem: &str) -> crate::error::Result<Vec<u8>> {
+    let body = pem
+        .trim()
+        .strip_prefix("-----BEGIN PUBLIC KEY-----")
+        .and_then(|s| s.strip_suffix("-----END PUBLIC KEY-----"))
+        .ok_or_else(|| crate::error::HaiError::Provider("expected one PUBLIC KEY block".into()))?;
+    let der = jacs::crypt::base64_decode(&body.lines().collect::<String>())
+        .map_err(|_| crate::error::HaiError::Provider("invalid public key encoding".into()))?;
+    canonical_public_key(&der)
+}
+
+#[cfg(feature = "jacs-crate")]
+pub(crate) fn canonical_public_key(bytes: &[u8]) -> crate::error::Result<Vec<u8>> {
+    const ED25519_SPKI: &[u8] = &[
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    match bytes.len() {
+        32 | 2592 => Ok(bytes.to_vec()),
+        44 if bytes.starts_with(ED25519_SPKI) => Ok(bytes[ED25519_SPKI.len()..].to_vec()),
+        2689 | 2710 => jacs::crypt::decode_composite_public_key_bytes(bytes)
+            .map_err(|_| crate::error::HaiError::Provider("invalid composite public key".into())),
+        _ => Err(crate::error::HaiError::Provider(
+            "unsupported registry public key".into(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::normalize_public_key_pem;

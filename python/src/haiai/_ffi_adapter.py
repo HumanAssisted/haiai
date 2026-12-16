@@ -665,6 +665,13 @@ class FFIAdapter:
         except RuntimeError as err:
             raise map_ffi_error(err) from err
 
+    def export_registration_identity(self) -> dict[str, Any]:
+        try:
+            raw = self._native.export_registration_identity_sync()
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
     def export_agent_json(self) -> dict[str, Any]:
         try:
             raw = self._native.export_agent_json_sync()
@@ -1534,6 +1541,13 @@ class AsyncFFIAdapter:
     async def verify_a2a_artifact(self, wrapped_json: str) -> dict[str, Any]:
         try:
             raw = await self._native.verify_a2a_artifact(wrapped_json)
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
+    async def export_registration_identity(self) -> dict[str, Any]:
+        try:
+            raw = await self._native.export_registration_identity()
             return json.loads(raw)
         except RuntimeError as err:
             raise map_ffi_error(err) from err

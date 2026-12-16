@@ -281,6 +281,37 @@ assert cfg.version == expected_version, (cfg.version, expected_version)
 
 
 class TestRotateKeysRegistersWithHai:
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("JACS_AGENT_ID_AND_VERSION", "old-id:old-version"),
+            ("JACS_AGENT_KEY_ALGORITHM", "pq2025"),
+            ("JACS_KEY_DIRECTORY", "other-keys"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_rejects_stale_reload_overrides_before_ffi(
+        self, rotation_context, monkeypatch, use_async, name, value
+    ):
+        from haiai import HYBRID_ALGORITHM, config
+        from haiai.async_client import AsyncHaiClient
+
+        cfg, _path, ffi, _data, reload, _agent = rotation_context
+        monkeypatch.setattr(cfg, "algorithm", "pq2025")
+        monkeypatch.setenv(name, value)
+        client = AsyncHaiClient() if use_async else HaiClient()
+        client._ffi = ffi
+        with pytest.raises(HaiAuthError, match=name):
+            if use_async:
+                await client.rotate_keys(algorithm=HYBRID_ALGORITHM)
+            else:
+                client.rotate_keys(algorithm=HYBRID_ALGORITHM)
+        ffi.rotate_keys.assert_not_called()
+        reload.assert_not_called()
+        assert config.get_config() is cfg
+        assert os.environ[name] == value
+
     @pytest.mark.parametrize("current", [None, "pq2025"])
     def test_no_override_without_an_explicit_legacy_suite(
         self, rotation_context, monkeypatch, current

@@ -23,7 +23,7 @@ class A2ACardRoute:
     algorithm: Literal["pq2025", "es256"]
     jacs_id: str
     issuer_algorithm: Literal["pq2025", "mldsa87-ecdsa-p384-sha512"]
-    kid: str | None = None
+    kid: str
 
 
 @dataclass(frozen=True)
@@ -51,16 +51,15 @@ async def sign_agent_card_v1(
     direct = (
         route.scope == "direct_root"
         and route.algorithm == route.issuer_algorithm == "pq2025"
-        and (route.kid is None or pin(route.kid))
     )
     scoped = (
         route.scope == "local_only"
         and route.algorithm in ("pq2025", "es256")
         and route.issuer_algorithm in ("pq2025", "mldsa87-ecdsa-p384-sha512")
-        and pin(route.kid)
     )
     if not (
         (direct or scoped)
+        and pin(route.kid)
         and pin(route.jacs_id)
         and pin(route.card_uri)
         and route.card_uri.startswith("https://")
@@ -111,7 +110,7 @@ async def sign_agent_card_v1(
         and evidence.get("algorithm") == route.algorithm
         and evidence.get("freshness") == "unchecked"
         and evidence.get("kid") == jwk["kid"]
-        and (route.kid is None or route.kid == jwk["kid"])
+        and route.kid == jwk["kid"]
         and (direct or evidence.get("issuerAlgorithm") == route.issuer_algorithm)
         and isinstance(params, dict)
         and extension.get("uri") == expected_uri

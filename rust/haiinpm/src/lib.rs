@@ -696,6 +696,14 @@ impl HaiClient {
     }
 
     #[napi]
+    pub async fn export_registration_identity(&self) -> Result<String> {
+        self.inner
+            .export_registration_identity()
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
     pub async fn export_agent_json(&self) -> Result<String> {
         self.inner.export_agent_json().await.map_err(to_napi_err)
     }

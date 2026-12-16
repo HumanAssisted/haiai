@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -120,7 +121,84 @@ def registration_material(cfg: AgentConfig, public_key: str | None) -> tuple[str
     return json.dumps(document, indent=2), pem if public_key is None else public_key
 
 
-def rotation_config(config_path: str | None) -> tuple[AgentConfig, Path]:
+def validate_identity_reload(
+    config_path: Path,
+    algorithm: str | None,
+    *,
+    key_dir: Path | None = None,
+    data_dir: Path | None = None,
+) -> None:
+    """Reject conflicting JACS overrides before registration or rotation commits.
+
+    JACS signs the file using the chosen identity. Its Python loader also
+    applies environment overrides, so check compatibility up front without
+    changing the process environment or rewriting the signed file.
+    """
+    from haiai.client import HYBRID_ALGORITHM
+
+    # JACS canonicalizes a requested alias but compares the loader override
+    # verbatim to the algorithm in the signed config.
+    target = algorithm
+    if algorithm == "ed25519":
+        target = "ring-Ed25519"
+    elif algorithm in ("id-MLDSA87-ECDSA-P384-SHA512", "MLDSA87-ECDSA-P384-SHA512"):
+        target = HYBRID_ALGORITHM
+
+    def reject(name: str) -> None:
+        raise HaiAuthError(
+            f"{name} conflicts with the new JACS identity. "
+            "Unset the override before creating or rotating keys."
+        )
+
+    # A new version cannot be known before the transaction.
+    if os.environ.get("JACS_AGENT_ID_AND_VERSION"):
+        reject("JACS_AGENT_ID_AND_VERSION")
+    override = os.environ.get("JACS_AGENT_KEY_ALGORITHM")
+    if override and override != target:
+        reject("JACS_AGENT_KEY_ALGORITHM")
+
+    defaults = {
+        "JACS_KEY_DIRECTORY": key_dir,
+        "JACS_DATA_DIRECTORY": data_dir,
+        "JACS_AGENT_PRIVATE_KEY_FILENAME": "jacs.private.pem.enc",
+        "JACS_AGENT_PUBLIC_KEY_FILENAME": "jacs.public.pem",
+        "JACS_DEFAULT_STORAGE": "fs",
+    }
+    if not any(os.environ.get(name) for name in defaults):
+        return
+    # JACS preserves paths from an existing config and resolves relative
+    # directories against its parent. The native loader authenticates the file.
+    try:
+        raw = json.loads(config_path.read_bytes()) if config_path.is_file() else {}
+    except (OSError, ValueError) as exc:
+        raise HaiAuthError("Cannot check JACS config before key changes") from exc
+    if not isinstance(raw, dict):
+        raise HaiAuthError("Expected a JACS config object before key changes")
+    for name, default in defaults.items():
+        value = os.environ.get(name)
+        if not value:
+            continue
+        expected = raw.get(name.lower(), default)
+        if name.endswith("_DIRECTORY"):
+            if (
+                not isinstance(expected, (str, Path))
+                or not expected
+                or (config_path.parent / value).resolve()
+                != (config_path.parent / expected).resolve()
+            ):
+                reject(name)
+        elif name == "JACS_DEFAULT_STORAGE":
+            # JACS maps these document routes to local filesystem identity storage.
+            local = ("fs", "remote", "sqlite", "rusqlite")
+            if value != expected and not (value in local and expected in local):
+                reject(name)
+        elif value != expected:
+            reject(name)
+
+
+def rotation_config(
+    config_path: str | None, algorithm: str | None
+) -> tuple[AgentConfig, Path, str | None]:
     """Pin rotation to the config authenticated by the loaded Python signer."""
     from haiai import config as config_mod
 
@@ -135,7 +213,9 @@ def rotation_config(config_path: str | None) -> tuple[AgentConfig, Path]:
             "Cannot rotate a different config path than the authenticated "
             "identity currently loaded by haiai.config.load()."
         )
-    return cfg, loaded_path
+    target = rotation_algorithm(cfg, algorithm)
+    validate_identity_reload(loaded_path, target or cfg.algorithm)
+    return cfg, loaded_path, target
 
 
 def rotation_algorithm(cfg: AgentConfig, requested: str | None) -> str | None:

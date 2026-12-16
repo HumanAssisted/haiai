@@ -122,6 +122,77 @@ def test_register_new_agent_writes_private_key_with_0600(
     assert mode == 0o600
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("JACS_AGENT_ID_AND_VERSION", "old-id:old-version"),
+        ("JACS_AGENT_KEY_ALGORITHM", "pq2025"),
+        ("JACS_AGENT_KEY_ALGORITHM", "MLDSA87-ECDSA-P384-SHA512"),
+        ("JACS_KEY_DIRECTORY", "./old/keys"),
+        ("JACS_DATA_DIRECTORY", "./old/data"),
+        ("JACS_AGENT_PRIVATE_KEY_FILENAME", "old.private"),
+        ("JACS_AGENT_PUBLIC_KEY_FILENAME", "old.public"),
+        ("JACS_DEFAULT_STORAGE", "invalid"),
+    ],
+)
+def test_bootstrap_rejects_stale_overrides_before_registration(
+    tmp_path, loaded_config, monkeypatch, name, value
+):
+    from haiai import config
+    from haiai.errors import HaiAuthError
+
+    previous = config.get_agent()
+    adapter = MagicMock()
+    monkeypatch.setattr("haiai.client.FFIAdapter", adapter)
+    monkeypatch.setenv(name, value)
+    path = tmp_path / "new.config.json"
+    with pytest.raises(HaiAuthError, match=name):
+        register_new_agent(
+            "new-agent",
+            "owner@example.test",
+            algorithm=HYBRID_ALGORITHM,
+            config_path=str(path),
+            key_dir=str(tmp_path / "new" / "keys"),
+            registration_key="one-use-test-key",
+            quiet=True,
+        )
+    adapter.assert_not_called()
+    assert not path.exists()
+    assert config.get_agent() is previous
+    assert os.environ[name] == value
+
+
+@pytest.mark.parametrize(
+    ("requested", "canonical"),
+    [
+        ("ed25519", "ring-Ed25519"),
+        ("id-MLDSA87-ECDSA-P384-SHA512", HYBRID_ALGORITHM),
+        ("pq2025", "pq2025"),
+    ],
+)
+def test_bootstrap_accepts_compatible_overrides(
+    tmp_path, monkeypatch, requested, canonical
+):
+    captured = {}
+    monkeypatch.setattr("haiai.client.FFIAdapter", _make_mock_ffi_adapter(captured))
+    monkeypatch.setenv("JACS_AGENT_KEY_ALGORITHM", canonical)
+    monkeypatch.setenv("JACS_AGENT_ID_AND_VERSION", "")
+    monkeypatch.setenv("JACS_KEY_DIRECTORY", "./keys")
+    monkeypatch.setenv("JACS_DATA_DIRECTORY", "./data")
+    monkeypatch.setenv("JACS_DEFAULT_STORAGE", "remote")
+    monkeypatch.setenv("JACS_AGENT_PRIVATE_KEY_FILENAME", "jacs.private.pem.enc")
+    monkeypatch.setenv("JACS_AGENT_PUBLIC_KEY_FILENAME", "jacs.public.pem")
+    register_new_agent(
+        "new-agent",
+        "owner@example.test",
+        algorithm=requested,
+        config_path=str(tmp_path / "jacs.config.json"),
+        key_dir=str(tmp_path / "keys"),
+        quiet=True,
+    )
+    assert captured["options"]["algorithm"] == requested
+
+
 def test_bootstrap_without_a_config_clears_the_previous_signer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

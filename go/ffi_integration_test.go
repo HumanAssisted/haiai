@@ -59,65 +59,36 @@ func toPascalCase(s string) string {
 	parts := strings.Split(s, "_")
 	var result strings.Builder
 	for _, part := range parts {
-		if len(part) > 0 {
+		// Match whole tokens so "identity" remains "Identity".
+		switch part {
+		case "json", "id", "url", "sse", "ws", "a2a":
+			result.WriteString(strings.ToUpper(part))
+		case "":
+			continue
+		default:
 			result.WriteString(strings.ToUpper(part[:1]) + part[1:])
 		}
 	}
-	// Handle special cases for Go naming conventions
-	r := result.String()
-	r = strings.ReplaceAll(r, "Json", "JSON")
-	r = strings.ReplaceAll(r, "Id", "ID")
-	r = strings.ReplaceAll(r, "Url", "URL")
-	// Fix double-replacements (e.g., JacsID -> JacsID is fine)
-	// Specific fixes for known methods:
-	if r == "JacsID" {
-		return "JacsID"
-	}
-	if r == "SetHaiAgentID" {
-		return "SetHaiAgentID"
-	}
-	if r == "CanonicalJSON" {
-		return "CanonicalJSON"
-	}
-	if r == "ExportAgentJSON" {
-		return "ExportAgentJSON"
-	}
-	if r == "VerifyA2aArtifact" {
-		return "VerifyA2AArtifact"
-	}
-	// SSE/WS acronym fixes
-	r = strings.ReplaceAll(r, "Sse", "SSE")
-	r = strings.ReplaceAll(r, "Ws", "WS")
-	return r
+	return result.String()
 }
 
-// ---------------------------------------------------------------------------
-// Test: FFIClient interface has all fixture methods
-// ---------------------------------------------------------------------------
-
 func TestFFIClientInterfaceHasAllFixtureMethods(t *testing.T) {
-	fixture := loadParityFixture(t)
-	fixtureNames := allFixtureMethodNames(fixture)
-
-	// Get methods from FFIClient interface via reflection.
-	ffiType := reflect.TypeOf((*FFIClient)(nil)).Elem()
-	ifaceMethods := make(map[string]bool)
-	for i := 0; i < ffiType.NumMethod(); i++ {
-		ifaceMethods[ffiType.Method(i).Name] = true
-	}
-
-	// Also include Close() which is in the interface but not in fixture
-	// (it's lifecycle, not API).
-
-	var missing []string
-	for _, name := range fixtureNames {
-		if !ifaceMethods[name] {
-			missing = append(missing, name)
+	names := allFixtureMethodNames(loadParityFixture(t))
+	native := reflect.TypeOf((*FFIRegistrationClient)(nil)).Elem()
+	legacy := reflect.TypeOf((*FFIClient)(nil)).Elem()
+	for _, name := range names {
+		if _, ok := native.MethodByName(name); !ok {
+			t.Errorf("native FFI missing fixture method %s", name)
+		}
+		_, required := legacy.MethodByName(name)
+		if required != (name != "ExportRegistrationIdentity") {
+			t.Errorf("unexpected legacy FFI requirement for %s", name)
 		}
 	}
-
-	if len(missing) > 0 {
-		t.Errorf("FFIClient interface is missing methods from parity fixture: %v", missing)
+	// Close handles the client lifetime and has no fixture entry.
+	if native.NumMethod() != len(names)+1 || legacy.NumMethod() != len(names) {
+		t.Errorf("FFI method counts differ from fixture: native=%d, legacy=%d, fixture=%d",
+			native.NumMethod(), legacy.NumMethod(), len(names))
 	}
 }
 

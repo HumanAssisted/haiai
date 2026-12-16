@@ -68,7 +68,10 @@ import {
   HaiConnectionError,
 } from './errors.js';
 import { signPayload, canonicalJson, getServerKeys } from './signing.js';
-import { loadConfig, loadConfigWithFormat } from './config.js';
+import * as nodePath from 'node:path';
+import * as nodeOs from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
+import { checkBootstrapConfig, checkRotationConfig, loadConfig, loadConfigWithFormat } from './config.js';
 import { JacsAgent } from '@hai.ai/jacs';
 // SSE/WS helpers retained in sse.ts and ws.ts for cleanup in Task 012.
 // Streaming now uses FFI handles (connectSse/connectWs).
@@ -100,6 +103,10 @@ type OpaqueTransportState = {
   onConnect?: (handle: number) => void;
   onClose?: () => void;
 };
+
+function identityPart(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value;
+}
 
 export class HaiClient {
   private config!: AgentConfig;
@@ -499,7 +506,12 @@ export class HaiClient {
     if (options?.registrationKey !== undefined) registerOptions.registration_key = options.registrationKey;
     if (options?.description) registerOptions.description = options.description;
     if (options?.domain) registerOptions.domain = options.domain;
-    if (options?.agentJson) registerOptions.agent_json = options.agentJson;
+    if (options?.agentJson !== undefined) {
+      if (typeof options.agentJson !== 'string' || !options.agentJson.trim()) {
+        throw new AuthenticationError('Registration agentJson must be a non-empty signed agent document.');
+      }
+      registerOptions.agent_json = options.agentJson;
+    }
     if (options?.publicKeyPem) registerOptions.public_key_pem = options.publicKeyPem;
     if (options?.agentJson === undefined && this.canonicalConfig) {
       const signed = this.agent.exportAgent();
@@ -552,31 +564,61 @@ export class HaiClient {
     if (options?.algorithm !== undefined) rotateOptions.algorithm = options.algorithm;
     if (options?.haiUrl) rotateOptions.hai_url = options.haiUrl;
 
-    const data = await this.ffi.rotateKeys(rotateOptions);
-
-    const newVersion = (data.new_version as string) || '';
-    if (newVersion) {
-      if (this.loadedFromConfig && this.configPath) {
-        // Rotation has committed. Keep local exports unavailable if the key
-        // cannot be reloaded or no longer matches the returned identity.
-        this.localReady = false;
-        await this.localAgent.load(this.configPath);
-        const doc = JSON.parse(this.localAgent.exportAgent());
-        if (doc.jacsVersion !== newVersion || (this.config.jacsId && doc.jacsId !== this.config.jacsId)) {
-          throw new AuthenticationError('Reloaded JACS identity differs from the rotation result.');
-        }
-        this.localReady = true;
+    let previous: { jacsId: string; jacsVersion: string } | undefined;
+    let target: string | undefined;
+    if (this.loadedFromConfig && this.configPath) {
+      // Legacy jacsAgentVersion may be an application semver. Use the
+      // authenticated agent's version for lineage in either config format.
+      const active = JSON.parse(this.agent.exportAgent());
+      if (!identityPart(active?.jacsId) || !identityPart(active?.jacsVersion)
+        || (this.config.jacsId && this.config.jacsId !== active.jacsId)
+        || (this.canonicalConfig && this.config.jacsAgentVersion !== active.jacsVersion)) {
+        throw new AuthenticationError('Loaded JACS identity differs from the rotation config.');
       }
-      this.config = { ...this.config, jacsAgentVersion: newVersion };
+      previous = { jacsId: active.jacsId, jacsVersion: active.jacsVersion };
+      target = await checkRotationConfig(this.configPath, this.canonicalConfig,
+        previous.jacsId, previous.jacsVersion, options?.algorithm);
     }
 
+    const data = await this.ffi.rotateKeys(rotateOptions);
+    // The native signer may already have committed. Prevent use of the old
+    // local signer even if the returned metadata is missing or malformed.
+    if (previous) this.localReady = false;
+    if (!identityPart(data?.new_version) || !identityPart(data.old_version)
+      || data.new_version === data.old_version || !identityPart(data.jacs_id)
+      || !identityPart(data.new_public_key_hash) || typeof data.registered_with_hai !== 'boolean'
+      || typeof data.signed_agent_json !== 'string' || !data.signed_agent_json.trim()
+      || (this.config.jacsId && data.jacs_id !== this.config.jacsId)
+      || (previous && (data.jacs_id !== previous.jacsId || data.old_version !== previous.jacsVersion))) {
+      throw new AuthenticationError('Invalid JACS rotation result. Reopen the client from its saved config.');
+    }
+    if (previous && this.configPath) {
+      try {
+        const signed = JSON.parse(data.signed_agent_json);
+        if (signed?.jacsId !== data.jacs_id || signed.jacsVersion !== data.new_version
+          || signed.jacsPreviousVersion !== data.old_version
+          || signed.jacsSignature?.publicKeyHash !== data.new_public_key_hash
+          || (target && signed.jacsSignature.signingAlgorithm !== target)) {
+          throw new AuthenticationError('Invalid signed agent in rotation result.');
+        }
+        await this.localAgent.load(this.configPath);
+        if (!isDeepStrictEqual(JSON.parse(this.localAgent.exportAgent()), signed)) {
+          throw new AuthenticationError('Reloaded JACS identity differs from the rotation result.');
+        }
+      } catch {
+        // JSON and native loader errors may include untrusted file contents.
+        throw new AuthenticationError('Could not confirm the JACS rotation result. Reopen the client from its saved config.');
+      }
+      this.localReady = true;
+    }
+    this.config = { ...this.config, jacsAgentVersion: data.new_version };
     return {
-      jacsId: (data.jacs_id as string) || this.jacsId,
-      oldVersion: (data.old_version as string) || '',
-      newVersion,
-      newPublicKeyHash: (data.new_public_key_hash as string) || '',
-      registeredWithHai: (data.registered_with_hai as boolean) ?? false,
-      signedAgentJson: (data.signed_agent_json as string) || '',
+      jacsId: data.jacs_id,
+      oldVersion: data.old_version,
+      newVersion: data.new_version,
+      newPublicKeyHash: data.new_public_key_hash,
+      registeredWithHai: data.registered_with_hai,
+      signedAgentJson: data.signed_agent_json,
     };
   }
 
@@ -941,7 +983,7 @@ export class HaiClient {
     configPath?: string;
     password?: string;
   }): Promise<RegistrationResult> {
-    const resolved = resolveRegisterNewAgentOptions(agentName, {
+    const resolved = await resolveRegisterNewAgentOptions(agentName, {
       ...options,
       baseUrl: this.baseUrl,
     });
@@ -2319,18 +2361,15 @@ function parseRawEmailJson(wire: Record<string, unknown>): RawEmailResult {
  *   key_directory, data_directory, config_path, description,
  *   [domain], [registration_key]
  */
-function resolveRegisterNewAgentOptions(
+async function resolveRegisterNewAgentOptions(
   agentName: string,
   opts: RegisterNewAgentCommonOptions & { baseUrl: string },
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   if (!opts.ownerEmail) {
     throw new HaiError(
       'ownerEmail is required -- agents must be associated with a verified HAI user',
     );
   }
-
-  const nodePath = require('node:path') as typeof import('node:path');
-  const nodeOs = require('node:os') as typeof import('node:os');
 
   const keyDir = opts.keyDir
     ? nodePath.resolve(opts.keyDir.replace(/^~(?=$|\/)/, nodeOs.homedir()))
@@ -2339,6 +2378,9 @@ function resolveRegisterNewAgentOptions(
     ? nodePath.resolve(opts.dataDir.replace(/^~(?=$|\/)/, nodeOs.homedir()))
     : nodePath.join(nodePath.dirname(keyDir), 'data');
   const configPath = nodePath.resolve(opts.configPath ?? './jacs.config.json');
+
+  const algorithm = opts.algorithm === undefined ? 'pq2025' : opts.algorithm;
+  await checkBootstrapConfig(configPath, algorithm, keyDir, dataDir);
 
   const password = opts.password ?? process.env.JACS_PRIVATE_KEY_PASSWORD;
   if (!password) {
@@ -2350,7 +2392,7 @@ function resolveRegisterNewAgentOptions(
   const payload: Record<string, unknown> = {
     agent_name: agentName,
     password,
-    algorithm: opts.algorithm === undefined ? 'pq2025' : opts.algorithm,
+    algorithm,
     owner_email: opts.ownerEmail,
     base_url: opts.baseUrl,
     key_directory: keyDir,
@@ -2437,7 +2479,7 @@ export async function registerNewAgent(
   options: RegisterNewAgentCommonOptions & { haiUrl?: string },
 ): Promise<RegistrationResult> {
   const baseUrl = options.haiUrl ?? DEFAULT_BASE_URL;
-  const payload = resolveRegisterNewAgentOptions(agentName, { ...options, baseUrl });
+  const payload = await resolveRegisterNewAgentOptions(agentName, { ...options, baseUrl });
 
   // Minimal FFI adapter config: just base_url. Mirrors Python client.py:2568.
   const ffiConfig = JSON.stringify({ base_url: baseUrl });

@@ -76,12 +76,13 @@ func TestPortableAgentCards(t *testing.T) {
 		if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), wrong, call); err == nil || calls != 0 {
 			t.Fatal("padded key permitted signing")
 		}
-		if route.Scope == "local_only" {
-			calls = 0
-			route.KID = ""
-			if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), route, call); err == nil || calls != 0 {
-				t.Fatal("missing scoped key permitted signing")
-			}
+		wrong.KID = ""
+		if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), wrong, call); err == nil || calls != 0 {
+			t.Fatal("missing key permitted signing")
+		}
+		wrong.KID = "rotated-key"
+		if _, err := SignAgentCardV1(context.Background(), string(fixture.Template), wrong, call); err == nil {
+			t.Fatal("stale signing key accepted")
 		}
 	}
 }

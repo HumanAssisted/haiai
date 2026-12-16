@@ -495,7 +495,9 @@ class AsyncHaiClient:
         ``HaiClient.rotate_keys()``. Local Python key state is reloaded after
         rotation, even when HAI registration is not confirmed.
         """
-        cfg, loaded_path = _client_shared.rotation_config(config_path)
+        cfg, loaded_path, target = _client_shared.rotation_config(
+            config_path, algorithm
+        )
         ffi = self._get_ffi()
         _client_shared.validate_rotation_client(
             cfg, await ffi.jacs_id(), hai_url, await ffi.base_url()
@@ -504,7 +506,7 @@ class AsyncHaiClient:
             rotation = await ffi.rotate_keys(
                 {
                     "register_with_hai": register_with_hai,
-                    "algorithm": _client_shared.rotation_algorithm(cfg, algorithm),
+                    "algorithm": target,
                 }
             )
         except Exception as exc:

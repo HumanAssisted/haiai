@@ -278,6 +278,7 @@ func TestCanonicalJacsConfigAfterProvisioning(t *testing.T) {
 		valid    bool
 	}{
 		{"agent:v1", true}, {"agent:", false}, {":v1", false}, {"agent:v1:other", false},
+		{" agent:v1", false}, {"agent :v1", false}, {"agent: v1", false}, {"agent:v1 ", false},
 	} {
 		data, _ := json.Marshal(map[string]string{
 			"jacs_agent_id_and_version": test.identity,

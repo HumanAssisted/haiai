@@ -20,7 +20,7 @@ pub const A2A_PROTOCOL_VERSION_10: &str = "1.0";
 pub const A2A_JACS_EXTENSION_URI: &str = "urn:jacs:provenance-v1";
 
 /// Independent expectations for a trusted, host-pinned `jacs a2a mcp` session.
-/// Only a direct pq2025 root can omit the key ID.
+/// Pin the expected key ID even for direct signing. Rotation preserves the JACS ID.
 #[derive(Debug, Clone, Copy)]
 pub struct A2ACardRoute<'a> {
     pub card_uri: &'a str,
@@ -57,11 +57,10 @@ where
         && route.issuer_algorithm == "pq2025";
     let scoped = route.scope == "local_only"
         && matches!(route.algorithm, "pq2025" | "es256")
-        && matches!(route.issuer_algorithm, "pq2025" | crate::HYBRID_ALGORITHM)
-        && route.kid.is_some();
+        && matches!(route.issuer_algorithm, "pq2025" | crate::HYBRID_ALGORITHM);
     if !(direct || scoped)
         || !pin(route.jacs_id)
-        || route.kid.is_some_and(|kid| !pin(kid))
+        || !route.kid.is_some_and(pin)
         || !pin(route.card_uri)
         || !route.card_uri.starts_with("https://")
     {
@@ -116,7 +115,7 @@ where
         || evidence["algorithm"] != route.algorithm
         || evidence["freshness"] != "unchecked"
         || !text(&evidence["kid"])
-        || route.kid.is_some_and(|kid| evidence["kid"] != kid)
+        || evidence["kid"].as_str() != route.kid
         || jwk["kid"] != evidence["kid"]
         || jwk["use"] != "sig"
         || !public

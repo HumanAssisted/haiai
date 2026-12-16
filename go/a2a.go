@@ -29,7 +29,7 @@ const (
 )
 
 // A2ACardRoute holds independent expectations for a trusted jacs a2a mcp session.
-// Both modes pin JacsID and IssuerAlgorithm. Only direct_root may omit KID.
+// Both modes pin JacsID, IssuerAlgorithm and KID to reject stale signing keys.
 type A2ACardRoute struct {
 	CardURI         string
 	Scope           string
@@ -56,9 +56,9 @@ func SignAgentCardV1(
 ) (*SignedA2ACard, error) {
 	direct := route.Scope == "direct_root" && route.Algorithm == "pq2025" && route.IssuerAlgorithm == "pq2025"
 	scoped := route.Scope == "local_only" && (route.Algorithm == "pq2025" || route.Algorithm == "es256") &&
-		(route.IssuerAlgorithm == "pq2025" || route.IssuerAlgorithm == HybridAlgorithm) && route.KID != ""
+		(route.IssuerAlgorithm == "pq2025" || route.IssuerAlgorithm == HybridAlgorithm)
 	if !(direct || scoped) || route.JacsID == "" || strings.TrimSpace(route.JacsID) != route.JacsID ||
-		strings.TrimSpace(route.KID) != route.KID || strings.TrimSpace(route.CardURI) != route.CardURI ||
+		route.KID == "" || strings.TrimSpace(route.KID) != route.KID || strings.TrimSpace(route.CardURI) != route.CardURI ||
 		!strings.HasPrefix(route.CardURI, "https://") || callTool == nil {
 		return nil, fmt.Errorf("invalid A2A card route or session")
 	}
@@ -106,7 +106,7 @@ func SignAgentCardV1(
 		extension.Params[keyField] != text("kid") || (scoped && evidence["issuerAlgorithm"] != route.IssuerAlgorithm) ||
 		evidence["scope"] != route.Scope || evidence["algorithm"] != route.Algorithm ||
 		evidence["freshness"] != "unchecked" || text("kid") == "" || jwk["use"] != "sig" ||
-		evidence["kid"] != text("kid") || (route.KID != "" && route.KID != text("kid")) {
+		evidence["kid"] != text("kid") || route.KID != text("kid") {
 		return nil, fmt.Errorf("JACS A2A verification did not match the selected route")
 	}
 	jwks, err := json.Marshal(map[string]any{"keys": []map[string]any{jwk}})

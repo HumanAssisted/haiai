@@ -1243,6 +1243,24 @@ impl JacsProvider for LocalJacsProvider {
         })
     }
 
+    fn export_registration_identity(&self) -> Result<(String, String)> {
+        // A rotation must not interleave the signed document and PEM reads.
+        let agent = self
+            .agent
+            .lock()
+            .map_err(|_| HaiError::Provider("failed to lock JACS agent".into()))?;
+        let value = agent
+            .get_value()
+            .ok_or_else(|| HaiError::Provider("local JACS agent is not loaded".into()))?;
+        let public_key = agent
+            .get_public_key()
+            .map_err(|_| HaiError::Provider("failed to export JACS public key".into()))?;
+        Ok((
+            serde_json::to_string_pretty(value)?,
+            normalize_public_key_pem(&public_key),
+        ))
+    }
+
     fn export_agent_json(&self) -> Result<String> {
         // Export the same in-memory identity used by public_key_pem and
         // request auth. A fresh config lookup could resolve a different key.
@@ -3096,7 +3114,9 @@ mod tests {
             document["jacsSignature"]["signingAlgorithm"],
             crate::HYBRID_ALGORITHM
         );
-        let pem = provider.public_key_pem().unwrap();
+        let (agent_json, pem) = provider.export_registration_identity().unwrap();
+        assert_eq!(agent_json, provider.export_agent_json().unwrap());
+        assert_eq!(pem, provider.public_key_pem().unwrap());
         let raw = jacs::crypt::decode_composite_public_key_bytes(pem.as_bytes()).unwrap();
         assert_eq!(pem, jacs::crypt::normalize_public_key_pem(&raw));
         let id = format!("{}:{}", created.agent_id, created.version);

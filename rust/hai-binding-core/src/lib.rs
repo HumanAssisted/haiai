@@ -613,6 +613,17 @@ impl HaiClientWrapper {
         Ok(client.verify_a2a_artifact(wrapped_json)?)
     }
 
+    /// Export paired enrollment fields without reading another config or key file.
+    pub async fn export_registration_identity(&self) -> HaiBindingResult<String> {
+        let client = self.inner.read().await;
+        let (agent_json, public_key_pem) = client.jacs_provider().export_registration_identity()?;
+        Ok(serde_json::json!({
+            "agent_json": agent_json,
+            "public_key_pem": public_key_pem,
+        })
+        .to_string())
+    }
+
     /// Export the agent JSON.
     pub async fn export_agent_json(&self) -> HaiBindingResult<String> {
         let client = self.inner.read().await;

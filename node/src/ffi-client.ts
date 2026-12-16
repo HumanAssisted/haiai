@@ -146,6 +146,7 @@ interface NativeHaiClient {
 
   // JACS Export
   exportAgentJson(): Promise<string>;
+  exportRegistrationIdentity(): Promise<string>;
 
   // Client State
   jacsId(): Promise<string>;
@@ -1054,6 +1055,15 @@ export class FFIClientAdapter {
   async verifyA2aArtifact(wrappedJson: string): Promise<Record<string, unknown>> {
     try {
       const json = await this.native.verifyA2aArtifact(wrappedJson);
+      return JSON.parse(json) as Record<string, unknown>;
+    } catch (err) {
+      throw mapFFIError(err);
+    }
+  }
+
+  async exportRegistrationIdentity(): Promise<Record<string, unknown>> {
+    try {
+      const json = await this.native.exportRegistrationIdentity();
       return JSON.parse(json) as Record<string, unknown>;
     } catch (err) {
       throw mapFFIError(err);

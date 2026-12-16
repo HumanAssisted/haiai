@@ -98,8 +98,10 @@ async def test_portable_card_no_fallback() -> None:
         raise RuntimeError("retired")
 
     for invalid in (
-        A2ACardRoute(uri, "direct_root", "es256", "weather", "pq2025"),
-        A2ACardRoute(uri, "local_only", "pq2025", "weather", "pq2025"),
+        A2ACardRoute(uri, "direct_root", "es256", "weather", "pq2025", "kid"),
+        A2ACardRoute(uri, "local_only", "pq2025", "weather", "pq2025", ""),
+        A2ACardRoute(uri, "direct_root", "pq2025", "weather", "pq2025", ""),
+        A2ACardRoute(uri, "direct_root", "pq2025", "weather", "pq2025", None),
         A2ACardRoute(uri, "direct_root", "pq2025", "weather", "pq2025", " kid"),
     ):
         with pytest.raises(ValueError, match="invalid A2A"):
@@ -144,7 +146,7 @@ async def test_portable_card_with_jacs_mcp(entry: dict[str, Any]) -> None:
             run("create", "--output", agent, "--algorithm", issuer, env=root_env)
         )
         args = ["--agent", agent, "--card-uri", uri, "--algorithm", algorithm]
-        kid = None
+        template = json.dumps(fixture["template"])
         if scoped:
             grant_path = Path(directory) / "grant.json"
             run(
@@ -161,6 +163,27 @@ async def test_portable_card_with_jacs_mcp(entry: dict[str, Any]) -> None:
             assert grant["issuerAlgorithm"] == issuer
             kid = grant["kid"]
             args.extend(["--kid", kid])
+        else:
+            # Pin the direct key using our trusted local vault before MCP starts.
+            # CLI --kid selects scoped keys only, so omit that flag for the root.
+            unsigned = Path(directory) / "template.json"
+            unsigned.write_text(template, encoding="utf-8")
+            card_path = str(Path(directory) / "root-card.json")
+            run(
+                "a2a",
+                "sign",
+                *args,
+                "--input",
+                str(unsigned),
+                "--output",
+                card_path,
+                env=root_env,
+            )
+            verified = json.loads(
+                run("a2a", "verify", *args, "--input", card_path, env={})
+            )
+            assert verified["valid"] and verified["scope"] == "direct_root"
+            kid = verified["kid"]
         route = A2ACardRoute(
             uri, entry["scope"], algorithm, public["agent_id"], issuer, kid
         )
@@ -179,7 +202,6 @@ async def test_portable_card_with_jacs_mcp(entry: dict[str, Any]) -> None:
                 assert len(reply.content) == 1 and reply.content[0].type == "text"
                 return reply.content[0].text
 
-            template = json.dumps(fixture["template"])
             result = await sign_agent_card_v1(template, route, call)
             extension = json.loads(result.card_json)["capabilities"]["extensions"][0]
             [jwk] = json.loads(result.jwks_json)["keys"]
@@ -191,7 +213,10 @@ async def test_portable_card_with_jacs_mcp(entry: dict[str, Any]) -> None:
                 with pytest.raises((McpError, RuntimeError)):
                     await sign_agent_card_v1(template, route, call)
             else:
-                assert extension["params"]["jacsRootKid"] == jwk["kid"]
+                assert extension["params"]["jacsRootKid"] == jwk["kid"] == kid
+                assert extension["params"]["jacsVersion"] == public["agent_version"]
+                with pytest.raises(ValueError, match="did not match"):
+                    await sign_agent_card_v1(template, replace(route, kid="old"), call)
                 other = str(Path(directory) / "other.json")
                 second = json.loads(run("create", "--output", other, env=root_env))
                 with pytest.raises(ValueError, match="did not match"):

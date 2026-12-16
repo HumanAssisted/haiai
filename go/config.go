@@ -52,7 +52,8 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if canonical.Identity != nil {
 		id, version, ok := strings.Cut(*canonical.Identity, ":")
-		if !ok || strings.Contains(version, ":") || strings.TrimSpace(id) == "" || strings.TrimSpace(version) == "" ||
+		if !ok || strings.Contains(version, ":") || id == "" || version == "" ||
+			strings.TrimSpace(id) != id || strings.TrimSpace(version) != version ||
 			canonical.KeyDir == nil || strings.TrimSpace(*canonical.KeyDir) == "" ||
 			(cfg.JacsID != "" && cfg.JacsID != id) {
 			return nil, newError(ErrConfigInvalid, "invalid or conflicting canonical JACS identity")

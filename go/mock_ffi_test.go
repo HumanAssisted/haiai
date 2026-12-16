@@ -9,7 +9,9 @@ import (
 	"strings"
 )
 
-// mockFFIClient implements FFIClient by delegating to an httptest.Server.
+var _ FFIRegistrationClient = (*mockFFIClient)(nil)
+
+// mockFFIClient implements FFIRegistrationClient by delegating to an httptest.Server.
 // This bridges the old httptest-based tests with the new FFI-based client.
 type mockFFIClient struct {
 	// httpHandler is called for each FFI method; the mock routes the method
@@ -29,7 +31,8 @@ type mockFFIClient struct {
 	// signResponseFn signs a response payload. Tests can override this.
 	signResponseFn func(payloadJSON string) (json.RawMessage, error)
 	// exportAgentJSONFn overrides ExportAgentJSON. Tests can override this.
-	exportAgentJSONFn func() (json.RawMessage, error)
+	exportAgentJSONFn            func() (json.RawMessage, error)
+	exportRegistrationIdentityFn func() (json.RawMessage, error)
 	// verifyA2AArtifactFn overrides VerifyA2AArtifact. Tests can override this.
 	verifyA2AArtifactFn func(wrappedJSON string) (json.RawMessage, error)
 	// rotateKeysFn overrides RotateKeys for unit tests. If nil, falls back to doPost.
@@ -515,6 +518,13 @@ func (m *mockFFIClient) VerifyA2AArtifact(wrappedJSON string) (json.RawMessage, 
 		return m.verifyA2AArtifactFn(wrappedJSON)
 	}
 	return nil, fmt.Errorf("mock: VerifyA2AArtifact not implemented")
+}
+
+func (m *mockFFIClient) ExportRegistrationIdentity() (json.RawMessage, error) {
+	if m.exportRegistrationIdentityFn != nil {
+		return m.exportRegistrationIdentityFn()
+	}
+	return nil, fmt.Errorf("mock: ExportRegistrationIdentity not implemented")
 }
 
 func (m *mockFFIClient) ExportAgentJSON() (json.RawMessage, error) {

@@ -869,6 +869,10 @@ pub extern "C" fn hai_build_auth_header(handle: HaiClientHandle) -> *mut c_char 
 }
 
 ffi_method_noarg!(hai_export_agent_json, export_agent_json);
+ffi_method_noarg!(
+    hai_export_registration_identity,
+    export_registration_identity
+);
 
 // =============================================================================
 // FFI Methods — Client State (Read)

@@ -349,6 +349,9 @@ impl<P: JacsProvider> JacsProvider for RemoteJacsProvider<P> {
     fn jacs_id(&self) -> &str {
         self.inner.jacs_id()
     }
+    fn export_registration_identity(&self) -> Result<(String, String)> {
+        self.inner.export_registration_identity()
+    }
     fn sign_string(&self, message: &str) -> Result<String> {
         self.inner.sign_string(message)
     }
@@ -1210,27 +1213,17 @@ struct RemoteVerifier {
 /// JACS signs the hash of the raw key. Composite PEM contains SPKI, so
 /// recover the components through JACS before verifying the hash.
 #[cfg(feature = "jacs-crate")]
-fn public_key_to_raw(bytes: &[u8]) -> Vec<u8> {
-    if let Ok(raw) = jacs::crypt::decode_composite_public_key_bytes(bytes) {
-        return raw;
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim();
-        if trimmed.contains("BEGIN PUBLIC KEY") {
-            let body: String = trimmed
-                .lines()
-                .filter(|line| !line.starts_with("-----"))
-                .collect();
-            if let Ok(raw) = jacs::crypt::base64_decode(&body) {
-                return raw;
-            }
+fn public_key_to_raw(bytes: &[u8]) -> Result<Vec<u8>> {
+    if let Ok(pem) = std::str::from_utf8(bytes) {
+        if pem.trim_start().starts_with("-----BEGIN") {
+            return crate::key_format::extract_public_key_bytes(pem);
         }
     }
-    bytes.to_vec()
+    crate::key_format::canonical_public_key(bytes)
 }
 
-/// Cache the same key for document verification and the PEM-based
-/// media resolver. A conflicting algorithm or key must fail before caching.
+/// The document verifier and the media resolver must see the very same key.
+/// The server may omit redundant fields on legacy Ed25519 or ML-DSA rows.
 #[cfg(feature = "jacs-crate")]
 fn registry_key_to_raw(
     pem: &str,
@@ -1238,33 +1231,25 @@ fn registry_key_to_raw(
     algorithm: Option<&str>,
 ) -> Result<Vec<u8>> {
     use jacs::protocol::SigningAlgorithm;
-    let hybrid = Some(SigningAlgorithm::CompositeMldsa87P384);
-    let pin = algorithm
-        .map(|label| {
-            SigningAlgorithm::from_wire_str(label)
-                .ok_or_else(|| HaiError::Provider("unsupported registry key algorithm".into()))
-        })
-        .transpose()?;
-    let from_pem = jacs::crypt::decode_composite_public_key_bytes(pem.as_bytes()).ok();
-    let from_raw = reported
-        .as_deref()
-        .and_then(|key| jacs::crypt::decode_composite_public_key_bytes(key).ok());
-    if pin == hybrid || from_pem.is_some() || from_raw.is_some() {
-        let raw =
-            from_pem.ok_or_else(|| HaiError::Provider("invalid hybrid registry PEM".into()))?;
-        if (algorithm.is_some() && algorithm != Some(crate::HYBRID_ALGORITHM))
-            || (reported.is_some() && from_raw.as_ref() != Some(&raw))
-        {
-            return Err(HaiError::Provider(
-                "inconsistent hybrid registry key or algorithm".into(),
-            ));
+    let raw = crate::key_format::extract_public_key_bytes(pem)?;
+    let detected = jacs::crypt::detect_algorithm_from_public_key(&raw)
+        .map_err(|_| HaiError::Provider("unsupported registry key".into()))?;
+    let profile = SigningAlgorithm::from_wire_str(detected.as_ref())
+        .ok_or_else(|| HaiError::Provider("unsupported registry key algorithm".into()))?;
+    let matches = match profile {
+        SigningAlgorithm::CompositeMldsa87P384 => algorithm == Some(crate::HYBRID_ALGORITHM),
+        SigningAlgorithm::Ed25519 | SigningAlgorithm::Pq2025 => {
+            algorithm.is_none_or(|label| SigningAlgorithm::from_wire_str(label) == Some(profile))
         }
-        return Ok(raw);
-    }
-    let raw = public_key_to_raw(pem.as_bytes());
-    if raw.is_empty() || reported.is_some_and(|bytes| bytes != raw) {
+        _ => false,
+    };
+    let reported = reported
+        .as_deref()
+        .map(crate::key_format::canonical_public_key)
+        .transpose()?;
+    if !matches || reported.is_some_and(|bytes| bytes != raw) {
         return Err(HaiError::Provider(
-            "inconsistent registry key material".into(),
+            "inconsistent registry key or algorithm".into(),
         ));
     }
     Ok(raw)
@@ -1333,6 +1318,7 @@ impl<P: JacsProvider> RemoteJacsProvider<P> {
             })?;
         let reported = response
             .get("public_key_raw_b64")
+            .filter(|v| !v.is_null())
             .map(|value| {
                 value
                     .as_str()
@@ -1349,6 +1335,7 @@ impl<P: JacsProvider> RemoteJacsProvider<P> {
             })?;
         let algorithm = response
             .get("algorithm")
+            .filter(|v| !v.is_null())
             .map(|value| {
                 value
                     .as_str()
@@ -1447,7 +1434,7 @@ impl<P: JacsProvider> crate::jacs::JacsVerificationProvider for RemoteJacsProvid
         // Accept PEM or raw bytes; JACS signature hashes bind to the raw form.
         let result = verifier
             .simple
-            .verify_with_key(document, public_key_to_raw(&key))
+            .verify_with_key(document, public_key_to_raw(&key)?)
             .map_err(|e| HaiError::Provider(format!("verify_with_key failed: {e}")))?;
         Ok(crate::jacs::map_verification_result(result))
     }
@@ -1585,7 +1572,7 @@ mod tests {
             jacs::simple::SimpleAgent::ephemeral(Some(crate::HYBRID_ALGORITHM)).unwrap();
         let key = agent.get_public_key().unwrap();
         let pem = crate::key_format::normalize_public_key_pem(&key);
-        assert_eq!(public_key_to_raw(pem.as_bytes()), key);
+        assert_eq!(public_key_to_raw(pem.as_bytes()).unwrap(), key);
         let pin = Some(crate::HYBRID_ALGORITHM);
         assert_eq!(registry_key_to_raw(&pem, None, pin).unwrap(), key);
         assert_eq!(
@@ -1598,6 +1585,7 @@ mod tests {
         assert!(registry_key_to_raw(&pem, None, Some(" ")).is_err());
         assert!(registry_key_to_raw(&pem, None, Some("id-MLDSA87-ECDSA-P384-SHA512")).is_err());
         assert!(registry_key_to_raw(&pem, None, Some("id-mldsa87-ecdsa-p384-sha512")).is_err());
+        assert!(registry_key_to_raw(&pem, None, None).is_err());
         assert!(registry_key_to_raw("invalid", Some(key), pin).is_err());
         let (other, _) = jacs::simple::SimpleAgent::ephemeral(Some("ed25519")).unwrap();
         let pem = other.get_public_key_pem().unwrap();
@@ -1607,6 +1595,31 @@ mod tests {
             key
         );
         assert!(registry_key_to_raw(&pem, Some(vec![0; 32]), Some("ed25519")).is_err());
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(&key);
+        let pem = crate::key_format::normalize_public_key_pem(&spki);
+        assert_eq!(
+            registry_key_to_raw(&pem, Some(key.clone()), Some("ring-Ed25519")).unwrap(),
+            key
+        );
+        assert_eq!(registry_key_to_raw(&pem, None, None).unwrap(), key);
+        assert!(registry_key_to_raw(&pem, None, Some("pq2025")).is_err());
+        assert!(registry_key_to_raw("invalid", None, Some("ed25519")).is_err());
+        assert!(registry_key_to_raw(&format!("{pem}{pem}"), None, None).is_err());
+        spki[8] ^= 1;
+        assert!(registry_key_to_raw(
+            &crate::key_format::normalize_public_key_pem(&spki),
+            None,
+            None
+        )
+        .is_err());
+        let mut pq = vec![0x5a; 2592];
+        pq[15..20].copy_from_slice(&[0x06, 0x03, 0x2b, 0x65, 0x70]);
+        let pem = crate::key_format::normalize_public_key_pem(&pq);
+        assert_eq!(registry_key_to_raw(&pem, None, Some("pq2025")).unwrap(), pq);
+        assert!(registry_key_to_raw(&pem, None, Some("ed25519")).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3325,6 +3338,29 @@ mod verify_tests {
                 "status": "active",
             }));
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn registry_lookup_accepts_legacy_ed25519_spki_with_null_hints() {
+        let (_dir, local, signed, id, version, pem) = signed_fixture("spki-legacy");
+        let snapshot = local.export_registration_identity().unwrap();
+        let server = MockServer::start_async().await;
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend(crate::key_format::extract_public_key_bytes(&pem).unwrap());
+        let _key = server.mock(|when, then| {
+            when.method(HMethod::GET)
+                .path(format!("/jacs/v1/agents/{id}/keys/{version}"));
+            then.status(200).json_body(json!({
+                "jacs_id": id, "version": version, "status": "active",
+                "public_key": crate::key_format::normalize_public_key_pem(&spki),
+                "public_key_raw_b64": null, "algorithm": null
+            }));
+        });
+        let remote = RemoteJacsProvider::from_inner(local, Some(server.base_url())).unwrap();
+        assert_eq!(remote.export_registration_identity().unwrap(), snapshot);
+        assert!(remote.verify_document(&signed).unwrap().valid);
     }
 
     #[tokio::test(flavor = "multi_thread")]

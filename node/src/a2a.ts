@@ -8,9 +8,9 @@ type AnyModule = Record<string, unknown>;
 export type A2ATrustPolicy = 'open' | 'verified' | 'strict';
 
 /** Independent expectations for a trusted, host-pinned jacs a2a mcp session. */
-export type A2ACardRoute = { cardUri: string; jacsId: string } & (
-  | { scope: 'direct_root'; algorithm: 'pq2025'; issuerAlgorithm: 'pq2025'; kid?: string }
-  | { scope: 'local_only'; algorithm: 'pq2025' | 'es256'; issuerAlgorithm: 'pq2025' | 'mldsa87-ecdsa-p384-sha512'; kid: string }
+export type A2ACardRoute = { cardUri: string; jacsId: string; kid: string } & (
+  | { scope: 'direct_root'; algorithm: 'pq2025'; issuerAlgorithm: 'pq2025' }
+  | { scope: 'local_only'; algorithm: 'pq2025' | 'es256'; issuerAlgorithm: 'pq2025' | 'mldsa87-ecdsa-p384-sha512' }
 );
 
 function parseCardResult(raw: string): Record<string, any> {
@@ -44,7 +44,7 @@ export async function signAgentCardV1(
   const { cardUri, scope, algorithm, kid, jacsId, issuerAlgorithm } = route;
   const pin = (value: unknown) => typeof value === 'string' && value.length > 0 && value.trim() === value;
   const direct = scope === 'direct_root' && algorithm === 'pq2025' && issuerAlgorithm === 'pq2025'
-    && (kid === undefined || pin(kid));
+    && pin(kid);
   const scoped = scope === 'local_only' && (algorithm === 'pq2025' || algorithm === 'es256')
     && (issuerAlgorithm === 'pq2025' || issuerAlgorithm === 'mldsa87-ecdsa-p384-sha512') && pin(kid);
   if (!(direct || scoped) || !pin(jacsId) || !pin(cardUri) || !cardUri.startsWith('https://')) {
@@ -75,7 +75,7 @@ export async function signAgentCardV1(
     || extension?.uri !== (direct ? 'urn:jacs:provenance-v1' : 'urn:jacs:a2a-scoped-v1')
     || extension?.params?.jacsId !== jacsId || extension.params[keyField] !== jwk.kid
     || (scoped && evidence.issuerAlgorithm !== issuerAlgorithm)
-    || evidence.kid !== jwk.kid || (kid !== undefined && jwk.kid !== kid)) {
+    || evidence.kid !== jwk.kid || jwk.kid !== kid) {
     throw new JacsModuleError('JACS A2A verification did not match the selected route');
   }
   return { cardJson, jwksJson: JSON.stringify({ keys: [jwk] }) };

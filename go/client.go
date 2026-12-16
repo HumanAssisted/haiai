@@ -52,6 +52,8 @@ type Client struct {
 	requestAuthAudience string
 	endpoint            string
 	jacsID              string
+	identityMu          sync.Mutex   // serializes registration snapshots and key rotation
+	jacsVersion         string       // expected version when loaded from a config
 	mu                  sync.RWMutex // protects haiAgentID and agentEmail
 	haiAgentID          string       // HAI-assigned agent UUID for email URL paths (set after registration)
 	agentEmail          string       // Agent's @hai.ai email address (set after registration)
@@ -174,6 +176,7 @@ func NewClient(opts ...Option) (*Client, error) {
 
 		if cl.jacsID == "" {
 			cl.jacsID = cfg.JacsID
+			cl.jacsVersion = cfg.JacsAgentVersion
 		}
 	}
 
@@ -364,9 +367,65 @@ type RegisterOptions struct {
 	RegistrationKey string `json:"registration_key,omitempty"`
 }
 
-// Register registers the agent with HAI.
+// ExportRegistrationIdentity returns the signed agent document and public PEM
+// from one snapshot of the loaded JACS signer, including after rotation.
+func (c *Client) ExportRegistrationIdentity() (agentJSON, publicKeyPEM string, err error) {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	return c.registrationIdentity()
+}
+
+func (c *Client) registrationIdentity() (string, string, error) {
+	exporter, ok := c.ffi.(FFIRegistrationClient)
+	if !ok {
+		return "", "", newError(ErrJacsNotLoaded, "registration export requires a local JACS provider")
+	}
+	raw, err := exporter.ExportRegistrationIdentity()
+	if err != nil {
+		return "", "", newError(ErrJacsOpFailed, "failed to export JACS registration identity")
+	}
+	var pair struct {
+		AgentJSON string `json:"agent_json"`
+		PublicKey string `json:"public_key_pem"`
+	}
+	var doc struct {
+		ID      string `json:"jacsId"`
+		Version string `json:"jacsVersion"`
+	}
+	if json.Unmarshal(raw, &pair) != nil || json.Unmarshal([]byte(pair.AgentJSON), &doc) != nil ||
+		doc.ID == "" || doc.ID != c.jacsID || strings.TrimSpace(doc.Version) == "" ||
+		(c.jacsVersion != "" && doc.Version != c.jacsVersion) ||
+		!strings.HasPrefix(pair.PublicKey, "-----BEGIN PUBLIC KEY-----") ||
+		!strings.HasSuffix(strings.TrimSpace(pair.PublicKey), "-----END PUBLIC KEY-----") {
+		return "", "", newError(ErrConfigInvalid, "invalid or mismatched JACS registration identity")
+	}
+	return pair.AgentJSON, pair.PublicKey, nil
+}
+
+// PublicKeyPEM returns the loaded JACS identity's public key in registration format.
+func (c *Client) PublicKeyPEM() (string, error) {
+	_, pem, err := c.ExportRegistrationIdentity()
+	return pem, err
+}
+
+// Register registers the agent with HAI. When AgentJSON is empty, the native
+// client supplies the signed document and matching public key together.
 // PublicKey is passed to FFI as raw PEM; Rust alone base64-encodes it for HTTP.
 func (c *Client) Register(ctx context.Context, opts RegisterOptions) (*RegistrationResult, error) {
+	if _, supported := c.ffi.(FFIRegistrationClient); supported && opts.AgentJSON == "" {
+		c.identityMu.Lock()
+		defer c.identityMu.Unlock()
+		document, pem, err := c.registrationIdentity()
+		if err != nil {
+			return nil, err
+		}
+		if opts.PublicKey != "" && strings.TrimSpace(opts.PublicKey) != strings.TrimSpace(pem) {
+			return nil, newError(ErrConfigInvalid, "registration public key differs from loaded JACS identity")
+		}
+		opts.AgentJSON, opts.PublicKey = document, pem
+	} else if opts.AgentJSON != "" && strings.TrimSpace(opts.AgentJSON) == "" {
+		return nil, newError(ErrConfigInvalid, "registration agent document cannot be blank")
+	}
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
 		return nil, wrapError(ErrInvalidResponse, err, "failed to marshal registration options")
@@ -411,6 +470,8 @@ func (c *Client) RotateKeys(ctx context.Context, opts *RotateKeysOptions) (*Rota
 		return nil, wrapError(ErrSigningFailed, err, "failed to build rotate_keys options")
 	}
 
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
 	// Delegate to Rust FFI -- handles keygen, signing, file ops, and HAI registration
 	raw, err := c.ffi.RotateKeys(string(optionsJSON))
 	if err != nil {
@@ -422,8 +483,10 @@ func (c *Client) RotateKeys(ctx context.Context, opts *RotateKeysOptions) (*Rota
 		return nil, wrapError(ErrInvalidResponse, err, "failed to decode rotation result")
 	}
 
-	// The FFI layer handles key state internally after rotation --
-	// no local key reload needed.
+	// Track the committed version for later enrollment without reloading keys.
+	if result.NewVersion != "" {
+		c.jacsVersion = result.NewVersion
+	}
 
 	return &result, nil
 }

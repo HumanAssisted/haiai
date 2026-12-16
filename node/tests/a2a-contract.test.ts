@@ -48,6 +48,18 @@ describe('portable Agent Cards', () => {
       }
     });
   }
+  it('requires an independently pinned current root key before calling JACS', async () => {
+    const route = { cardUri: fixture.cardUri, scope: 'direct_root', algorithm: 'pq2025', jacsId: 'weather', issuerAlgorithm: 'pq2025' } as const;
+    let calls = 0;
+    const sign = async () => { calls++; return '{}'; };
+    // @ts-expect-error JavaScript callers can omit the root pin.
+    await expect(signAgentCardV1(template, route, sign)).rejects.toThrow('invalid A2A');
+    for (const kid of ['', ' ', ' padded ']) {
+      await expect(signAgentCardV1(template, { ...route, kid }, sign)).rejects.toThrow('invalid A2A');
+    }
+    expect(calls).toBe(0);
+  });
+
   it('never signs for a missing scoped key or retries on failure', async () => {
     const route = { cardUri: fixture.cardUri, scope: 'local_only', algorithm: 'pq2025', jacsId: 'weather', issuerAlgorithm: 'pq2025', kid: '' } as const;
     let calls = 0;

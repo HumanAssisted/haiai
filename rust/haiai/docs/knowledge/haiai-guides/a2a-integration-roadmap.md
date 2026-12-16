@@ -60,9 +60,10 @@ status. Remote trust, freshness, publication and withdrawal on expiry or
 retirement remain the publisher's responsibility.
 
 Direct signing uses `direct_root`, the identity credential and `pq2025` for
-both the card and issuer algorithm. Pin the expected JACS ID in every route.
-A direct route can also pin the root JWK key ID. Omit `--kid` on the direct
-MCP host command. A hybrid identity always uses
+both the card and issuer algorithm. Pin the expected JACS ID and key ID
+in every SDK route. For a direct route, obtain the current root JWK
+`kid` from the trusted identity record and refresh it after rotation.
+Omit `--kid` on the direct MCP host command. That flag selects a scoped key. A hybrid identity always uses
 `local_only` and a scoped key. Use a separate `es256` grant only for a peer
 requiring classical compatibility. Its card signature is classical even
 when a hybrid root authorizes the key. An error never triggers a retry

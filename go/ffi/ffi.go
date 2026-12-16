@@ -150,6 +150,7 @@ extern char* hai_verify_a2a_artifact(HaiClientHandle handle, const char* wrapped
 extern char* hai_build_auth_header(HaiClientHandle handle);
 extern char* hai_build_request_auth_header(HaiClientHandle handle, const char* request_json);
 extern char* hai_export_agent_json(HaiClientHandle handle);
+extern char* hai_export_registration_identity(HaiClientHandle handle);
 
 // Client State (Read)
 extern char* hai_jacs_id(HaiClientHandle handle);
@@ -1219,6 +1220,16 @@ func (c *Client) VerifyA2AArtifact(wrappedJSON string) (json.RawMessage, error) 
 	cs := cString(wrappedJSON)
 	defer C.free(unsafe.Pointer(cs))
 	return parseEnvelope(goString(C.hai_verify_a2a_artifact(c.handle, cs)))
+}
+
+// ExportRegistrationIdentity returns the signed agent and public PEM from one signer snapshot.
+func (c *Client) ExportRegistrationIdentity() (json.RawMessage, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.checkClosed(); err != nil {
+		return nil, err
+	}
+	return parseEnvelope(goString(C.hai_export_registration_identity(c.handle)))
 }
 
 func (c *Client) ExportAgentJSON() (json.RawMessage, error) {

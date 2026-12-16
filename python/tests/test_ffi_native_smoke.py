@@ -489,6 +489,8 @@ def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
     from jacs import SimpleAgent
 
     from haiai import HYBRID_ALGORITHM, HaiClient, config, register_new_agent
+    from haiai.async_client import AsyncHaiClient
+    from haiai.errors import HaiAuthError
 
     captured = []
 
@@ -517,6 +519,9 @@ def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
         monkeypatch.setenv("JACS_CONFIG_PATH", str(tmp_path / "previous.json"))
         monkeypatch.setenv("JACS_DEFAULT_STORAGE", "fs")
         monkeypatch.setenv("JACS_KEYCHAIN_BACKEND", "disabled")
+        monkeypatch.setenv("JACS_AGENT_KEY_ALGORITHM", HYBRID_ALGORITHM)
+        monkeypatch.setenv("JACS_KEY_DIRECTORY", str(keys))
+        monkeypatch.setenv("JACS_DATA_DIRECTORY", str(tmp_path / "data"))
         result = register_new_agent(
             "hybrid-hosted",
             "owner@example.test",
@@ -538,7 +543,11 @@ def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
         assert agent.get_public_key_pem().encode() == base64.b64decode(
             payload["public_key"], validate=True
         )
-        header = HaiClient().build_request_auth_header("GET", f"{url}/api/v1/agents/me")
+        client = HaiClient()
+        identity = client._get_ffi().export_registration_identity()
+        assert json.loads(identity["agent_json"]) == signed
+        assert identity["public_key_pem"] == agent.get_public_key_pem()
+        header = client.build_request_auth_header("GET", f"{url}/api/v1/agents/me")
         claims = _unverified_request_auth_claims(header)
         assert claims["keyId"] == f"{signed['jacsId']}:{signed['jacsVersion']}"
         assert claims["signingAlgorithm"] == HYBRID_ALGORITHM
@@ -550,9 +559,31 @@ def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
         assert path.read_bytes() == original
         preview = HaiClient().register(url, preview=True)
         assert json.loads(json.loads(preview.payload_json)["agent_json"]) == signed
-        rotation = HaiClient().rotate_keys(register_with_hai=False)
+        with monkeypatch.context() as stale:
+            stale.setenv(
+                "JACS_AGENT_ID_AND_VERSION",
+                f"{signed['jacsId']}:{signed['jacsVersion']}",
+            )
+            with pytest.raises(HaiAuthError, match="JACS_AGENT_ID_AND_VERSION"):
+                client.rotate_keys(register_with_hai=False)
+            assert path.read_bytes() == original
+            assert config.get_config().version == signed["jacsVersion"]
+        rotation = client.rotate_keys(register_with_hai=False)
         assert rotation.jacs_id == signed["jacsId"]
         assert config.get_config().algorithm == HYBRID_ALGORITHM
+        rotated = client._get_ffi().export_registration_identity()
+        assert json.loads(rotated["agent_json"]) == json.loads(
+            rotation.signed_agent_json
+        )
+        assert rotated["public_key_pem"] != identity["public_key_pem"]
+        assert (
+            rotated["public_key_pem"] == config._get_native_agent().get_public_key_pem()
+        )
+        reloaded = asyncio.run(
+            AsyncHaiClient()._get_ffi().export_registration_identity()
+        )
+        assert json.loads(reloaded["agent_json"]) == json.loads(rotated["agent_json"])
+        assert reloaded["public_key_pem"] == rotated["public_key_pem"]
         assert not list(keys.glob("jacs.ecosystem.*"))
     finally:
         config.reset()

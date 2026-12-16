@@ -1,6 +1,90 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { AgentConfig } from './types.js';
+import { AuthenticationError } from './errors.js';
+
+/** JACS writes canonical labels to the signed configuration. These are
+ * accepted request aliases only. A stale environment value is never rewritten. */
+function signedAlgorithm(label: string | undefined): string | undefined {
+  if (label === 'ed25519') return 'ring-Ed25519';
+  if (label === 'MLDSA87-ECDSA-P384-SHA512' || label === 'id-MLDSA87-ECDSA-P384-SHA512') {
+    return 'mldsa87-ecdsa-p384-sha512';
+  }
+  return label;
+}
+
+type IdentitySettings = {
+  jacs_agent_key_algorithm?: string;
+  jacs_agent_private_key_filename?: string;
+  jacs_agent_public_key_filename?: string;
+  jacs_key_directory?: string;
+  jacs_data_directory?: string;
+  jacs_default_storage?: string;
+  jacs_agent_id_and_version?: string;
+};
+
+/** Check before key creation or rotation can consume a registration token or
+ * commit a new key. Never mutate process.env across native or concurrent work. */
+function checkIdentityOverrides(configPath: string, settings: IdentitySettings): void {
+  const expected: Record<string, string | undefined> = {
+    // A new identity or version cannot be pinned in advance.
+    JACS_AGENT_ID_AND_VERSION: undefined,
+    JACS_AGENT_KEY_ALGORITHM: signedAlgorithm(settings.jacs_agent_key_algorithm),
+    JACS_AGENT_PRIVATE_KEY_FILENAME: settings.jacs_agent_private_key_filename ?? 'jacs.private.pem.enc',
+    JACS_AGENT_PUBLIC_KEY_FILENAME: settings.jacs_agent_public_key_filename ?? 'jacs.public.pem',
+    JACS_KEY_DIRECTORY: settings.jacs_key_directory,
+    JACS_DATA_DIRECTORY: settings.jacs_data_directory,
+    JACS_DEFAULT_STORAGE: settings.jacs_default_storage ?? 'fs',
+  };
+  const configDir = dirname(configPath);
+  // These outer document stores all use the filesystem for the local signer.
+  const signerStorage = (value?: string) =>
+    value === 'remote' || value === 'sqlite' || value === 'rusqlite' ? 'fs' : value;
+  for (const [key, value] of Object.entries(expected)) {
+    const override = process.env[key];
+    if (!override || override === value) continue;
+    if (key === 'JACS_DEFAULT_STORAGE' && signerStorage(override) === signerStorage(value)) continue;
+    if ((key === 'JACS_KEY_DIRECTORY' || key === 'JACS_DATA_DIRECTORY') && value
+      && resolve(configDir, override) === resolve(configDir, value)) continue;
+    throw new AuthenticationError(`Conflicting ${key} would prevent loading the new JACS identity. Unset it before continuing.`);
+  }
+}
+
+async function identitySettings(configPath: string, allowMissing: boolean): Promise<IdentitySettings> {
+  try {
+    const raw: unknown = JSON.parse(await readFile(configPath, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as IdentitySettings;
+  } catch (error) {
+    if (allowMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+  }
+  throw new AuthenticationError('Cannot check the JACS config before changing keys.');
+}
+
+export async function checkBootstrapConfig(
+  configPath: string, algorithm: string, keyDir: string, dataDir: string,
+): Promise<void> {
+  // JACS retains directories and filenames from an existing config even
+  // when the request specifies different defaults for a new workspace.
+  const existing = await identitySettings(configPath, true);
+  checkIdentityOverrides(configPath, {
+    jacs_key_directory: keyDir,
+    jacs_data_directory: dataDir,
+    ...existing,
+    jacs_agent_key_algorithm: algorithm,
+  });
+}
+
+export async function checkRotationConfig(
+  configPath: string, canonical: boolean, id: string, version: string, algorithm?: string,
+): Promise<string | undefined> {
+  const settings = await identitySettings(configPath, false);
+  if (canonical && settings.jacs_agent_id_and_version !== `${id}:${version}`) {
+    throw new AuthenticationError('Saved JACS identity changed. Reopen the client before rotating.');
+  }
+  const target = signedAlgorithm(algorithm ?? settings.jacs_agent_key_algorithm);
+  checkIdentityOverrides(configPath, { ...settings, jacs_agent_key_algorithm: target });
+  return target;
+}
 
 const ENV_PASSWORD = 'JACS_PRIVATE_KEY_PASSWORD';
 const ENV_PASSWORD_FILE = 'JACS_PASSWORD_FILE';

@@ -107,6 +107,7 @@ export function createMockFFI(overrides?: Partial<MockFFI>): FFIClientAdapter {
     canonicalJson: defaultReject,
     verifyA2aArtifact: defaultReject,
     exportAgentJson: defaultReject,
+    exportRegistrationIdentity: defaultReject,
     // Client State
     jacsId: defaultReject,
     baseUrl: defaultReject,

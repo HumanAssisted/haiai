@@ -84,22 +84,21 @@ def check_published(ref, native, npm, crates, target):
             ],
             check=True,
         )
-    if target == "rust":
-        for name, version in crates.items():
-            release = metadata(f"https://crates.io/api/v1/crates/{name}/{version}")[
-                "version"
-            ]
-            if release["num"] != version or release["yanked"]:
-                raise SystemExit(
-                    f"Missing active crates.io release for {name} {version}"
-                )
-    elif target == "node":
+    # The Node and Python extensions also resolve the Rust workspace
+    # with local patches removed. Validate its release before any upload.
+    for name, version in crates.items():
+        release = metadata(f"https://crates.io/api/v1/crates/{name}/{version}")[
+            "version"
+        ]
+        if release["num"] != version or release["yanked"]:
+            raise SystemExit(f"Missing active crates.io release for {name} {version}")
+    if target == "node":
         package = metadata(f"https://registry.npmjs.org/@hai.ai%2fjacs/{npm}")
         if package.get("version") != npm or not (package.get("dist") or {}).get(
             "integrity"
         ):
             raise SystemExit(f"Missing npm release for @hai.ai/jacs {npm}")
-    else:
+    elif target == "python":
         check_wheels(native)
 
 

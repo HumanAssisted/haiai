@@ -3,7 +3,7 @@
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from check_jacs_release import check_pins, check_published, check_rust
 
@@ -90,24 +90,28 @@ class JacsReleaseCheck(unittest.TestCase):
             with self.subTest(target=target):
                 git.reset_mock()
                 metadata.reset_mock()
-                metadata.return_value = response
+                metadata.side_effect = [rust] if target == "rust" else [rust, response]
                 check_published(*args, target)
-                metadata.assert_called_once_with(url)
+                expected = [call("https://crates.io/api/v1/crates/jacs-core/0.17.1")]
+                if target != "rust":
+                    expected.append(call(url))
+                self.assertEqual(metadata.call_args_list, expected)
                 tags = ["refs/tags/crate/v0.17.1"]
                 if target == "node":
                     tags.append("refs/tags/npm/v0.17.1")
                 self.assertEqual([c.args[0][-1] for c in git.call_args_list], tags)
 
-        metadata.return_value = {"urls": wheels[:-1]}
+        metadata.side_effect = [rust, {"urls": wheels[:-1]}]
         with self.assertRaisesRegex(SystemExit, "PyPI"):
             check_published(*args, "python")
         for invalid in [{"version": "0.17.0"}, {"version": "0.17.1"}]:
-            metadata.return_value = invalid
+            metadata.side_effect = [rust, invalid]
             with self.assertRaisesRegex(SystemExit, "npm"):
                 check_published(*args, "node")
-        metadata.return_value = {"version": {"num": "0.17.1", "yanked": True}}
-        with self.assertRaisesRegex(SystemExit, "crates.io"):
-            check_published(*args, "rust")
+        for target in ("node", "python", "rust"):
+            metadata.side_effect = [{"version": {"num": "0.17.1", "yanked": True}}]
+            with self.assertRaisesRegex(SystemExit, "crates.io"):
+                check_published(*args, target)
 
     def test_make_and_workflows_scope_release_checks(self):
         import subprocess

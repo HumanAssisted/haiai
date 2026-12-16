@@ -32,6 +32,8 @@
 package haiai_test
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -45,6 +47,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/HumanAssisted/haiai-go"
 	"github.com/HumanAssisted/haiai-go/ffi"
 )
 
@@ -228,6 +231,79 @@ func TestNativeSmokeSaveMemoryLocalPath(t *testing.T) {
 	if !strings.Contains(string(recordBytes), "local-smoke-content") {
 		t.Errorf("expected stored signed-text artifact to contain plaintext, got %q",
 			string(recordBytes))
+	}
+}
+
+// TestNativeSmokeHybridRegistration enrolls a local-only hybrid identity
+// through the same Go client and native HTTP path as an existing agent.
+func TestNativeSmokeHybridRegistration(t *testing.T) {
+	cli, ok := locateHaiaiCLI()
+	if !ok {
+		t.Skip("haiai CLI unavailable")
+	}
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "jacs.config.json")
+	t.Setenv("JACS_DEFAULT_STORAGE", "fs")
+	t.Setenv("JACS_PRIVATE_KEY_PASSWORD", "go-only-offline-smoke")
+	cmd := exec.Command(cli, "init", "--quiet", "--name", "offline-smoke",
+		"--register", "false", "--algorithm", haiai.HybridAlgorithm,
+		"--data-dir", filepath.Join(dir, "data"), "--key-dir", filepath.Join(dir, "keys"),
+		"--config-path", configPath)
+	cmd.Dir = dir
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("offline hybrid initialization failed: %v", err)
+	}
+	t.Setenv("JACS_CONFIG_PATH", configPath)
+	cfg, err := haiai.LoadConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitted := make(chan map[string]string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/agents/register" ||
+			json.NewDecoder(r.Body).Decode(&body) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		submitted <- body
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"agent_id": "accepted", "jacs_id": cfg.JacsID})
+	}))
+	defer server.Close()
+	nativeConfig, _ := json.Marshal(map[string]string{
+		"base_url": server.URL, "jacs_config_path": configPath, "jacs_id": cfg.JacsID,
+	})
+	native, err := ffi.NewClient(string(nativeConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer native.Close()
+	client, err := haiai.NewClient(haiai.WithFFIClient(native), haiai.WithEndpoint(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem, err := client.PublicKeyPEM()
+	if err != nil || !strings.HasPrefix(pem, "-----BEGIN PUBLIC KEY-----") {
+		t.Fatal("missing public PEM")
+	}
+	result, err := client.Register(context.Background(), haiai.RegisterOptions{})
+	if err != nil || result.AgentID != "accepted" {
+		t.Fatalf("hybrid registration failed: %v", err)
+	}
+	body := <-submitted
+	var doc struct {
+		ID        string `json:"jacsId"`
+		Version   string `json:"jacsVersion"`
+		Signature struct {
+			Algorithm string `json:"signingAlgorithm"`
+		} `json:"jacsSignature"`
+	}
+	if json.Unmarshal([]byte(body["agent_json"]), &doc) != nil ||
+		doc.ID != cfg.JacsID || doc.Version != cfg.JacsAgentVersion ||
+		doc.Signature.Algorithm != haiai.HybridAlgorithm ||
+		body["public_key"] != base64.StdEncoding.EncodeToString([]byte(pem)) {
+		t.Fatal("registration did not preserve the signed hybrid identity and public key")
 	}
 }
 
