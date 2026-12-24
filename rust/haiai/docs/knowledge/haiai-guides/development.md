@@ -329,6 +329,25 @@ merging the candidate does not authorize publishing.
 
 > **FFI build requirements:** All language SDKs require a Rust toolchain to build from source.
 
+### Faster optimized rebuilds
+
+Use `cargo build` for debugging: it keeps full debug information. When you need
+optimized code while editing, use the `fast-release` profile:
+
+```bash
+cd rust
+RUSTC_WRAPPER= cargo build --locked --profile fast-release -p haiai-cli
+```
+
+Rebuilding the CLI after an edit to `haiai` took about 4 seconds, against 61
+with `--release` (Rust 1.97, two-core Linux, no shared cache). The first build
+takes about as long as a release build and used 3.1 GB, against 1.1 GB.
+
+Keep the empty `RUSTC_WRAPPER=`. A shared compiler cache such as kache removes
+incremental compilation, which is where the speed comes from. Panics show file
+and line numbers; add `CARGO_PROFILE_FAST_RELEASE_DEBUG=full` for variables in a
+debugger. Published packages keep `--release`.
+
 ## Parity testing
 
 Every API surface is governed by a JSON fixture in `fixtures/`. Tests enforce bidirectional coverage: they fail if code adds something not in the fixture, or if the fixture declares something not in code. This catches drift in any direction.
