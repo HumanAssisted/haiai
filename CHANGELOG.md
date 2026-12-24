@@ -11,9 +11,9 @@
 - Rust, Python, Node, Go and the CLI can provision a composite ML-DSA-87 and ECDSA P-384 identity. Default provisioning stays on `pq2025`. An existing hybrid key keeps both components on rotation.
 - Use a trusted local JACS MCP session for scoped A2A card signing, verification and public key discovery. Pin the key ID for both direct and scoped signing. Existing discovery helpers remain available.
 
-### Patch ML-DSA verification — 2026-12-15
+### Patch ML-DSA signing and verification — 2026-12-24
 
-- Update the Rust SDK lockfile to `fips204` 0.5.1 for RUSTSEC-2026-0682. Rebuild and redeploy affected binaries to pick up the fix. Existing keys and signing settings stay unchanged.
+- Update the Rust SDK lockfile to `fips204` 0.5.2 for RUSTSEC-2026-0682 (verification) and RUSTSEC-2026-0707 (a low-severity timing issue in signing). Rebuild and redeploy affected binaries to pick up the fixes. Existing keys, signatures and signing settings stay unchanged. The release check now refuses anything older.
 
 ### Fix the managed-agent network allowlist — 2026-12-06
 
