@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Update ML-DSA signing — 2026-12-24
+
+- Update the Rust SDK lockfile to `fips204` 0.5.2 for RUSTSEC-2026-0707, a low-severity timing issue in signing. Rebuild and redeploy affected binaries to pick up the fix. Existing keys, signatures and signing settings stay unchanged. The release check now refuses anything older.
+
 ### Opt in to hybrid identities and scoped A2A credentials — 2026-12-15
 
 - Go uses the signed config’s agent reference for enrollment and rejects an invalid local identity before trying a home-directory signer.

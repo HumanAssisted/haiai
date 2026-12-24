@@ -71,7 +71,7 @@ The Rust binding uses the sibling JACS checkout under `archive/native` and
 This reviewed 0.17.0 source contains fixes made after the 0.17.0 release.
 
 For a release, first confirm the coordinated JACS release includes #420 and
-`fips204` 0.5.1 or later. Check out its `crate/v` tag, run
+`fips204` 0.5.2 or later. Check out its `crate/v` tag, run
 `make bump-jacs-version V=<released-version>`, review the Rust, Node and Python
 lockfiles, then run `make check-versions` and
 `make check-jacs-release JACS_SOURCE_DIR=../JACS`. The release gate rejects the

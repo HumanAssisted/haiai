@@ -39,7 +39,7 @@ class JacsReleaseCheck(unittest.TestCase):
             path_pins = package("jacs-core", "0.17.1") + package(
                 "jacs-mcp-compat", "0.17.1"
             )
-            fips = package("fips204", "0.5.1")
+            fips = package("fips204", "0.5.2")
             lock.write_text(path_pins + fips)
             crates = check_rust(rust, "0.17.1", "0.17.1")
             self.assertEqual(crates["jacs-mcp-compat"], "0.17.1")
@@ -49,7 +49,7 @@ class JacsReleaseCheck(unittest.TestCase):
             lock.write_text(fips)
             with self.assertRaisesRegex(SystemExit, "jacs-mcp-compat"):
                 check_rust(rust, "0.17.1", "0.17.1")
-            lock.write_text(path_pins + package("fips204", "0.5.0"))
+            lock.write_text(path_pins + package("fips204", "0.5.1"))
             with self.assertRaisesRegex(SystemExit, "fips204"):
                 check_rust(rust, "0.17.1", "0.17.1")
             lock.write_text(path_pins + fips)

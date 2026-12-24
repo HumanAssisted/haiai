@@ -53,7 +53,7 @@ def check_rust(rust, native, core):
     missing = set(crates) | {"fips204"}
     for dep in tomllib.loads((rust / "Cargo.lock").read_text()).get("package", []):
         missing.discard(dep["name"])
-        if dep["name"] == "fips204" and not at_least(dep["version"], (0, 5, 1)):
+        if dep["name"] == "fips204" and not at_least(dep["version"], (0, 5, 2)):
             raise SystemExit("Refresh Cargo.lock for fips204 before publishing")
         if dep["name"] in crates and dep["version"] != crates[dep["name"]]:
             raise SystemExit(f"Refresh Cargo.lock for {dep['name']} before publishing")
