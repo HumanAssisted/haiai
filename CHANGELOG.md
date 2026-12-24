@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Smaller CLI downloads and faster local builds — 2026-12-23
+
+- The published `haiai` CLI is built with thin link-time optimization. On Linux x86_64 the binary goes from 54.6 MB to 45.7 MB, and the compressed download is about 11% smaller. Release builds take about 20% longer. Test builds and the language bindings are unchanged.
+- `cargo build --profile fast-release` gives contributors an optimized, incremental build with file and line numbers in backtraces. See [Development](DEVELOPMENT.md#faster-optimized-rebuilds).
+
 ### Opt in to hybrid identities and scoped A2A credentials — 2026-12-15
 
 - Go uses the signed config’s agent reference for enrollment and rejects an invalid local identity before trying a home-directory signer.
