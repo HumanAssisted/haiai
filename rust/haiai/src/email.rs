@@ -1006,6 +1006,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dns_answer_has_a_limit() {
+        let vectors = dns_vectors();
+        let agent = &vectors["valid"][0];
+        let (id, pem) = (text(agent, "agent_id"), text(agent, "public_key_pem"));
+        for (unrelated, read) in [(200 * 1024, true), (256 * 1024, false)] {
+            let answer = serde_json::json!({"Status": 0, "Answer": [
+                {"type": 16, "data": "x".repeat(unrelated)},
+                {"type": 16, "data": text(agent, "txt_value")},
+            ]});
+            let resolver = resolver("agent.example.com", answer);
+            let url = resolver.url("/resolve");
+            match check_agent_dns(&url, "agent.example.com", id, pem).await {
+                Ok(check) => assert!(read && check == DnsRecordCheck::Verified, "{check:?}"),
+                Err(error) => assert!(!read && error.to_string().contains("too large"), "{error}"),
+            }
+        }
+    }
+
     #[test]
     fn older_dns_record_matches_normalized_jacs_hash() {
         let vectors = dns_vectors();
