@@ -17,6 +17,7 @@ use crate::types::KeyRegistryResponse;
 use crate::types::{ChainEntry, EmailVerificationResultV2, FieldResult, FieldStatus};
 
 use jacs::simple::SimpleAgent;
+use tokio::time::{timeout_at, Instant};
 
 // Re-export JACS email types for consumer convenience.
 pub use jacs::email::{
@@ -32,6 +33,11 @@ use jacs::error::JacsError;
 
 /// Time limit for each registry or DNS request of an email check.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
+
+/// Time limit for all parents of one forwarded email together. They are looked
+/// up one after another, so [`LOOKUP_TIMEOUT`] alone would let one email with
+/// many parents hold the check for most of an hour.
+const PARENTS_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Most parents that one forwarded email may have. Mail servers refuse a
 /// message as a loop after about 100 hops (RFC 5321, section 6.3), so genuine
@@ -297,8 +303,9 @@ async fn verify_email_with_resolver(
         .into_iter()
         .map(convert_chain_entry)
         .collect::<Vec<_>>();
-    for (entry, parent) in chain.iter_mut().skip(1).zip(&parents) {
-        match verify_parent(parent, hai_url, &agent).await {
+    let checks = verify_parents(&parents, hai_url, &agent).await;
+    for ((entry, parent), check) in chain.iter_mut().skip(1).zip(&parents).zip(checks) {
+        match check {
             Ok(()) => {
                 // Report the signer of the document that was checked.
                 entry.signer = parent.payload.headers.from.value.clone();
@@ -392,6 +399,33 @@ fn linked_parents<'a>(
         }
     }
     parents
+}
+
+/// Verify the parents one after another. Those that are left when
+/// [`PARENTS_TIMEOUT`] ends are not verified.
+async fn verify_parents(
+    parents: &[LinkedParent<'_>],
+    hai_url: &str,
+    agent: &SimpleAgent,
+) -> Vec<Result<()>> {
+    let deadline = Instant::now() + PARENTS_TIMEOUT;
+    let mut checks = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let check = if Instant::now() < deadline {
+            timeout_at(deadline, verify_parent(parent, hai_url, agent))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        checks.push(check.unwrap_or_else(|| {
+            Err(HaiError::Provider(format!(
+                "not checked: the time limit of {} seconds for all parents of an email ended",
+                PARENTS_TIMEOUT.as_secs()
+            )))
+        }));
+    }
+    checks
 }
 
 /// Verify a parent's signature document with the key that the registry lists
@@ -1375,6 +1409,44 @@ mod tests {
         let lookup = fetch_public_key_from_registry(&url, "agent@example.com");
         let result = tokio::time::timeout(LOOKUP_TIMEOUT * 2, lookup).await;
         assert!(result.expect("the lookup ends by itself").is_err());
+    }
+
+    /// One email cannot hold the check for `LOOKUP_TIMEOUT` times its parents.
+    #[tokio::test(start_paused = true)]
+    async fn all_parent_lookups_share_one_time_limit() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let (agent, _) = SimpleAgent::ephemeral(None).unwrap();
+        let signed = get_jacs_attachment(&sign_email(DRAFT, &agent).unwrap()).unwrap();
+        let attachment = ParsedAttachment {
+            filename: "jacs-signature.json".into(),
+            content_type: "application/json".into(),
+            content: signed,
+            content_transfer_encoding: None,
+            content_disposition: None,
+            content_id: None,
+        };
+        let parents: Vec<_> = (0..MAX_FORWARDED_PARENTS)
+            .map(|_| LinkedParent::read(&attachment).unwrap())
+            .collect();
+
+        let started = Instant::now();
+        let checks = verify_parents(&parents, &url, &agent).await;
+        assert!(started.elapsed() < PARENTS_TIMEOUT + LOOKUP_TIMEOUT);
+
+        // Every parent has an answer, and the last ones say why.
+        assert_eq!(checks.len(), parents.len());
+        let reasons: Vec<_> = checks
+            .into_iter()
+            .map(|check| check.unwrap_err().to_string())
+            .collect();
+        assert!(
+            reasons[0].contains("Failed to fetch public key"),
+            "{}",
+            reasons[0]
+        );
+        assert!(reasons[MAX_FORWARDED_PARENTS - 1]
+            .contains("time limit of 120 seconds for all parents of an email ended"));
     }
 
     #[test]
