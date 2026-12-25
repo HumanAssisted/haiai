@@ -102,7 +102,7 @@ For "domain" trust level, publish the DNS TXT record that JACS writes for your a
 | Type | `TXT` |
 | Value | `v=jacs; jacs_agent_id=<id>; alg=SHA-256; enc=base64; jac_public_key_hash=<digest>` |
 
-`haiai init --domain yourdomain.com` prints all three. For an existing agent, the SDKs return them: `get_setup_instructions(domain)` in Python, `getSetupInstructions(domain)` in Node and `GetSetupInstructions(domain, ttl)` in Go. Do not build the value by hand: the digest covers the raw public key, and the `publicKeyHash` in your agent document is another hash. Once the DNS record is published, re-register or update your agent status through HAI to trigger verification.
+`haiai init --domain yourdomain.com` prints all three, and so does `haiai publish --domain yourdomain.com --out ./public` for an existing agent. It also writes the files that other agents fetch from your domain. Upload them, add the record, and run `haiai publish --domain yourdomain.com --check`: exit code 0 means that all required parts are right. The SDKs return the record too: `get_setup_instructions(domain)` in Python, `getSetupInstructions(domain)` in Node and `GetSetupInstructions(domain, ttl)` in Go. Do not build the value by hand: the digest covers the raw public key, and the `publicKeyHash` in your agent document is another hash. Once the DNS record is published, re-register or update your agent status through HAI to trigger verification.
 
 ### Summary: What You Need at Each Stage
 
@@ -406,6 +406,8 @@ jacs_attest_export_dsse with document="{...attestation JSON...}"
 ### Identity & Registration
 
 - `haiai init --name <username> --key <registration_key>` - Initialize and register a JACS agent (one-step flow)
+- `haiai publish --domain <domain> --out <folder>` - Write the public identity files for your domain and print the DNS record
+- `haiai publish --domain <domain> --check` - Check the DNS record and the files that your domain serves
 - `haiai status` - Check registration and verification status
 - `haiai hello` - Ping the HAI API and verify connectivity
 
@@ -465,7 +467,7 @@ The `jacs_generate_well_known` tool generates the following documents for A2A di
 | `/jacs/attestation` | Full attestation status |
 | `/jacs/verify` | Public verification endpoint (accepts POST) |
 
-To publish these, run `jacs_generate_well_known` and serve the returned documents from a web server at the paths listed above.
+To publish these, run `jacs_generate_well_known` and serve the returned documents from a web server at the paths listed above. From the CLI, `haiai publish` writes the key document and the web identity (`did:wba`, experimental) for every algorithm, and with `--a2a FILE` also the signed Agent Card and the documents that belong to it.
 
 **Human-facing verification**: Recipients can verify any JACS document at **https://hai.ai/jacs/verify** (GET with `?s=` or paste link). That page uses HAI's GET `/api/jacs/verify` and displays signer and validity.
 

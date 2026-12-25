@@ -37,7 +37,9 @@ an inline JACS signature and saves `hello.txt.bak`; verification should report
 all signatures valid and exit 0. These operations need no HAI account or API.
 With an optional `--domain example.com`, `init` also prints the DNS TXT record
 to publish for the agent: its name, type and value, and the same record as one
-zone-file line.
+zone-file line. Then `haiai publish --out ./public` writes the files for that
+domain, and `haiai publish --check` tests what the domain serves. See
+[Publish your identity at your domain](../../README.md#publish-your-identity-at-your-domain).
 
 Options:
 
@@ -135,6 +137,7 @@ Use `haiai --help` and `haiai <command> --help` for the complete parser referenc
 |---------|-------------|
 | `init` | Create keys/config; defaults to registration, use `--register=false` locally |
 | `register` | Manually enroll an existing local identity with `--key` and optional `--config-path` |
+| `publish` | Write the public identity files for your domain with `--out DIR`, or test the domain with `--check` |
 | `hello` | Authenticated handshake with HAI |
 | `status` | Check registration and verification status |
 | `update` | Update agent metadata and re-sign |

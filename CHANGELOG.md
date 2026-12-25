@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Publish an identity at your domain — 2026-12-24
+
+- New command: `haiai publish --domain agent.example.com --out ./public` writes the files that others fetch from your domain, and prints the DNS record as name, type and value. The files are the key document `.well-known/jacs-pubkey.json` and the web identity (`did:wba`, experimental in JACS). It works for every algorithm. `--provider plain|route53|gcloud|azure|cloudflare` adds the record in the form of that provider.
+- `haiai publish --domain agent.example.com --check` tests the DNS record and the files at the domain, says for each part `ok`, `FAILED` or `not published` and what to do next, and exits with 0 only if all required parts are right.
+- `--a2a FILE` also writes a signed A2A 1.0 Agent Card for the service that the file describes. Only this step needs the key password, and JACS signs a card only with a `pq2025` key. Without `--a2a`, no card is written.
+- The command writes public data only. It refuses a folder that contains the keys, the data or the configuration of the agent, does not follow symbolic links below the folder, and replaces only its own files for the same agent. Without `--domain` it uses the domain of the agent. `--json` prints one JSON object.
+- The same in Rust: `haiai::publish::PublicIdentity`, which loads an agent without its password, and `LocalJacsProvider::a2a_documents`.
+- `haiai init --domain` ends with the command that publishes the identity.
+
 ### One DNS record for JACS and haiai — 2026-12-24
 
 - The email check accepts the DNS record that JACS tells an owner to publish (`v=jacs; ...; jac_public_key_hash=...`), for the agent id that the registry returned. Until now it accepted only the older haiai form (`v=hai.ai; ...; jacs_public_key_hash=...`), which still counts unless it names another agent. Unrelated and outdated records at the same name no longer hide a good one, and a long record that arrives in several pieces is joined. If JACS finds a broken or contradictory `v=jacs` record for the agent, the check fails, as it does in JACS.
@@ -15,7 +24,7 @@
 ### Check forwarded email against the signed link — 2026-12-24
 
 - `verify_email` checks each parent of a forwarded email in the attachment that the signed link (`parent_signature_hash`) names. Another attachment by the same signer no longer counts, and the reported signer comes from the checked attachment. Genuine forwards keep verifying, also when they carry other signed documents by the same agent.
-- Registry and DNS requests of the check end after 30 seconds, like the other SDK requests. An email with more than 100 forwarded parents is refused with an error. A parent that does not verify is logged as a warning with the reason.
+- Registry and DNS requests of the check end after 30 seconds, like the other SDK requests. A DNS answer of more than 256 KiB is refused. An email with more than 100 forwarded parents is refused with an error. A parent that does not verify is logged as a warning with the reason.
 - All parents of one email together have two minutes. Parents that are left then are not verified, and the log says why.
 
 ### Update vulnerable Rust dependencies — 2026-12-24
