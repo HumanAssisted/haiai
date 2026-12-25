@@ -1029,7 +1029,8 @@ fn is_own_file(path: &str, existing: &Value, agent_id: &str) -> bool {
     }
 }
 
-/// Write all documents under `root`, each one completely or not at all.
+/// Write all documents under `root`, each one completely or not at all. The old
+/// files are replaced only when all new ones are on the disk.
 fn write_documents(root: &Path, documents: &[(String, Value)], agent_id: &str) -> Result<()> {
     // Look at every path before the first file is written.
     let mut targets = Vec::with_capacity(documents.len());
@@ -1037,10 +1038,12 @@ fn write_documents(root: &Path, documents: &[(String, Value)], agent_id: &str) -
         let target = inspect_target(root, path, document, agent_id)?;
         targets.push((target, serde_json::to_string_pretty(document)? + "\n"));
     }
+    let failed = |target: &Path, error: std::io::Error| {
+        HaiError::Message(format!("cannot write {}: {error}", target.display()))
+    };
+    let mut written = Vec::with_capacity(targets.len());
     for (target, text) in targets {
-        let failed = |error: std::io::Error| {
-            HaiError::Message(format!("cannot write {}: {error}", target.display()))
-        };
+        let failed = |error| failed(&target, error);
         let folder = target.parent().unwrap_or(root);
         fs::create_dir_all(folder).map_err(failed)?;
         let mut file = tempfile::NamedTempFile::new_in(folder).map_err(failed)?;
@@ -1054,7 +1057,11 @@ fn write_documents(root: &Path, documents: &[(String, Value)], agent_id: &str) -
                 .set_permissions(everybody_reads)
                 .map_err(failed)?;
         }
-        file.persist(&target).map_err(|error| failed(error.error))?;
+        written.push((file, target));
+    }
+    for (file, target) in written {
+        file.persist(&target)
+            .map_err(|error| failed(&target, error.error))?;
     }
     Ok(())
 }
@@ -1888,6 +1895,37 @@ mod tests {
             assert_eq!(fs::read(&key_document).unwrap(), before);
         }
         assert!(other.identity.publish(&out, None).is_err());
+    }
+
+    /// The files belong together, so a folder that cannot be written to must not
+    /// leave a mix of old and new ones.
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_replaces_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let agent = TestAgent::new("ed25519");
+        let out = agent.publish(false).out;
+        let key_document = out.join(&KEY_DOCUMENT_PATH[1..]);
+        let id = &agent.created.agent_id;
+        let before = format!(r#"{{"agentId": "{id}", "timestamp": "earlier"}}"#);
+        fs::write(&key_document, &before).unwrap();
+        let description = out.join(&agent.own_path("description.json")[1..]);
+        let folder = description.parent().unwrap();
+
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        // The superuser may write everywhere.
+        let writable = tempfile::NamedTempFile::new_in(folder).is_ok();
+        let result = agent.identity.publish(&out, None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            return;
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cannot write"), "{error}");
+        assert!(error.contains("description.json"), "{error}");
+        assert_eq!(fs::read_to_string(&key_document).unwrap(), before);
+        let entries = fs::read_dir(key_document.parent().unwrap()).unwrap();
+        assert_eq!(entries.count(), 2, "a temporary file is left");
     }
 
     #[test]
