@@ -3428,6 +3428,8 @@ mod tests {
             "connect_ws",
             "ws_next_event",
             "ws_close",
+            // Standalone and without a client, for Go's package function GetDnsRecord.
+            "dns_record_for_document",
         ]
         .into_iter()
         .collect();

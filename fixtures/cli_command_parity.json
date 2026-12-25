@@ -13,7 +13,7 @@
     },
     {
       "name": "publish",
-      "args": ["domain:string?", "out:string?", "check:bool", "a2a:string?", "provider:string?", "json:bool"]
+      "args": ["domain:string?", "out:string?", "check:bool", "dns_resolver:string?", "allow_private_addresses:bool", "a2a:string?", "provider:string?", "json:bool"]
     },
     {
       "name": "mcp",
