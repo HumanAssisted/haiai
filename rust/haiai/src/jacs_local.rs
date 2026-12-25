@@ -230,6 +230,31 @@ impl LocalJacsProvider {
         Ok(provider)
     }
 
+    /// Let JACS sign an A2A 1.0 Agent Card for a service, and return it with the
+    /// documents that belong to it, as pairs of path and document.
+    ///
+    /// `service_json` describes the service in the JACS form: `protocolVersion`,
+    /// `messagingUrl`, `skills`, `defaultInputModes` and `defaultOutputModes`.
+    /// JACS signs a card only with a `pq2025` key.
+    pub fn a2a_documents(&self, service_json: &str) -> Result<Vec<(String, Value)>> {
+        let mut agent = self
+            .agent
+            .lock()
+            .map_err(|e| HaiError::Provider(format!("failed to lock JACS agent: {e}")))?;
+        let key_directory = agent
+            .key_paths()
+            .map(|paths| paths.key_directory.clone())
+            .unwrap_or_default();
+        jacs::a2a::extension::generate_well_known_documents_with_options(
+            &mut agent,
+            &key_directory,
+            None,
+            None,
+            Some(service_json),
+        )
+        .map_err(|e| HaiError::Provider(format!("JACS wrote no Agent Card: {e}")))
+    }
+
     fn load_config(
         config_path: Option<&Path>,
         storage_label: Option<&str>,
@@ -238,23 +263,7 @@ impl LocalJacsProvider {
     ) -> Result<Self> {
         let _config_env_lock = lock_jacs_config_env();
         let config_path = resolve_jacs_config_path(config_path);
-        let mut config = jacs::config::Config::from_file(&config_path.display().to_string())
-            .map_err(|e| {
-                HaiError::Provider(format!(
-                    "failed to load config from {}: {e}",
-                    config_path.display()
-                ))
-            })?;
-        // Defensive: preserve config_dir through apply_env_overrides.
-        // config_dir is #[serde(skip)] metadata that must survive env overrides
-        // so that Agent::from_config resolves storage paths relative to the
-        // config file, not CWD. See Issue 024.
-        if apply_env_overrides {
-            let saved_config_dir = config.config_dir().map(std::path::PathBuf::from);
-            config.apply_env_overrides();
-            config.set_config_dir(saved_config_dir);
-        }
-        canonicalize_config_dirs(&mut config, &config_path)?;
+        let mut config = read_jacs_config(&config_path, apply_env_overrides)?;
         let document_dir = resolve_config_relative_path(
             &config_path,
             config
@@ -951,6 +960,71 @@ fn resolve_config_relative_path(config_path: &Path, candidate: &str) -> PathBuf 
             .unwrap_or_else(|| Path::new("."))
             .join(path)
     }
+}
+
+fn read_jacs_config(config_path: &Path, apply_env_overrides: bool) -> Result<jacs::config::Config> {
+    let mut config =
+        jacs::config::Config::from_file(&config_path.display().to_string()).map_err(|e| {
+            HaiError::Provider(format!(
+                "failed to load config from {}: {e}",
+                config_path.display()
+            ))
+        })?;
+    // Defensive: preserve config_dir through apply_env_overrides.
+    // config_dir is #[serde(skip)] metadata that must survive env overrides
+    // so that Agent::from_config resolves storage paths relative to the
+    // config file, not CWD. See Issue 024.
+    if apply_env_overrides {
+        let saved_config_dir = config.config_dir().map(std::path::PathBuf::from);
+        config.apply_env_overrides();
+        config.set_config_dir(saved_config_dir);
+    }
+    canonicalize_config_dirs(&mut config, config_path)?;
+    Ok(config)
+}
+
+/// Load the public half of a configured agent: no password is needed and no
+/// private key is read. `domain` stands in for the configured domain. Also
+/// returns the configuration file and the key and data folders.
+pub(crate) fn load_public_agent(
+    config_path: Option<&Path>,
+    domain: Option<&str>,
+) -> Result<(jacs::agent::Agent, Vec<PathBuf>)> {
+    let _config_env_lock = lock_jacs_config_env();
+    let config_path = resolve_jacs_config_path(config_path);
+    let mut config = read_jacs_config(&config_path, true)?;
+    if let Some(domain) = domain {
+        let nothing =
+            jacs::config::Config::new(None, None, None, None, None, None, None, None, None);
+        let mut stand_in = serde_json::to_value(nothing)?;
+        stand_in["jacs_agent_domain"] = Value::from(domain);
+        // Like JACS when it creates an agent: the DNS record of a new domain is
+        // a condition only if the configuration says so, because the record
+        // cannot be there before it is published.
+        if config.jacs_dns_validate().is_none() {
+            stand_in["jacs_dns_validate"] = Value::from(false);
+        }
+        if config.jacs_dns_required().is_none() {
+            stand_in["jacs_dns_required"] = Value::from(false);
+        }
+        config.merge(serde_json::from_value(stand_in)?);
+    }
+    let folder = |configured: &Option<String>, default: &str| {
+        let folder = configured.as_deref().unwrap_or(default);
+        PathBuf::from(canonicalize_config_dir(&config_path, folder))
+    };
+    let private_paths = vec![
+        folder(config.jacs_key_directory(), "./jacs_keys"),
+        folder(config.jacs_data_directory(), "./jacs_data"),
+        std::fs::canonicalize(&config_path).unwrap_or_else(|_| config_path.clone()),
+    ];
+    let agent = jacs::agent::Agent::from_config_public_only(config).map_err(|e| {
+        HaiError::Provider(format!(
+            "failed to load the public identity from {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    Ok((agent, private_paths))
 }
 
 fn canonicalize_config_dirs(config: &mut jacs::config::Config, config_path: &Path) -> Result<()> {

@@ -568,9 +568,19 @@ async fn check_agent_dns(
     agent_id: &str,
     public_key_pem: &str,
 ) -> Result<DnsRecordCheck> {
+    let answer = fetch_dns_txt_records(&reqwest::Client::new(), resolver, domain).await?;
+    check_agent_records(&answer.records, domain, agent_id, public_key_pem)
+}
+
+/// What these TXT records say about an agent and its key.
+pub(crate) fn check_agent_records(
+    records: &[String],
+    domain: &str,
+    agent_id: &str,
+    public_key_pem: &str,
+) -> Result<DnsRecordCheck> {
     let public_key = extract_public_key_bytes(public_key_pem)?;
-    let records = fetch_dns_txt_records(resolver, domain).await?;
-    let check = match select_agent_txt_records(&records, domain, agent_id) {
+    let check = match select_agent_txt_records(records, domain, agent_id) {
         Ok(selected) => {
             let mut selected = selected.iter();
             if selected.any(|record| record_matches_public_key(record, &public_key)) {
@@ -586,10 +596,10 @@ async fn check_agent_dns(
     };
 
     // An older record that names another agent says nothing about this one.
-    let older = records.into_iter().filter(|record| {
+    let older = records.iter().filter(|record| {
         txt_field(record, "jacs_agent_id=").is_none_or(|named_agent| named_agent == agent_id)
     });
-    if dns_txt_records_verify_public_key(&older.collect::<Vec<_>>(), public_key_pem) {
+    if dns_txt_records_verify_public_key(older, public_key_pem) {
         return Ok(DnsRecordCheck::VerifiedOlderForm);
     }
     Ok(check)
@@ -607,21 +617,25 @@ async fn check_agent_dns(
 /// Returns `Ok(true)` if verified, `Ok(false)` if the hash doesn't match,
 /// or `Err` if the DNS lookup fails.
 pub async fn verify_dns_public_key(domain: &str, public_key_pem: &str) -> Result<bool> {
-    let txt_records = fetch_dns_txt_records(DEFAULT_DNS_RESOLVER, domain).await?;
+    let client = reqwest::Client::new();
+    let answer = fetch_dns_txt_records(&client, DEFAULT_DNS_RESOLVER, domain).await?;
     Ok(dns_txt_records_verify_public_key(
-        &txt_records,
+        &answer.records,
         public_key_pem,
     ))
 }
 
-fn dns_txt_records_verify_public_key(records: &[String], public_key_pem: &str) -> bool {
+fn dns_txt_records_verify_public_key<'a>(
+    records: impl IntoIterator<Item = &'a String>,
+    public_key_pem: &str,
+) -> bool {
     // Compute expected hash via JACS's canonical helper. Per CLAUDE.md Rule 1
     // (delegate all crypto to JACS) we MUST NOT recompute SHA-256 locally.
     let expected_hash = hash_public_key(public_key_pem);
 
     // Another record at the same name must not hide a good one.
     records
-        .iter()
+        .into_iter()
         .any(|record| dns_txt_record_matches_expected_hash(record, &expected_hash))
 }
 
@@ -630,13 +644,28 @@ fn dns_txt_record_matches_expected_hash(record: &str, expected_hash: &str) -> bo
 }
 
 /// The value of a field such as `jacs_agent_id=` in a record of the older form.
-fn txt_field<'a>(record: &'a str, field: &str) -> Option<&'a str> {
+pub(crate) fn txt_field<'a>(record: &'a str, field: &str) -> Option<&'a str> {
     let mut parts = record.split(';');
     parts.find_map(|part| part.trim().strip_prefix(field).map(str::trim))
 }
 
+/// The TXT records at a name.
+pub(crate) struct TxtAnswer {
+    pub(crate) records: Vec<String>,
+    /// The resolver validated the answer with DNSSEC.
+    pub(crate) dnssec: bool,
+}
+
+/// Most bytes of a DNS answer. DNS itself allows 64 KiB for all records of a
+/// name, and JSON makes the text longer.
+const MAX_DNS_ANSWER_BYTES: usize = 256 * 1024;
+
 /// Fetch the TXT records at `_v1.agent.jacs.{domain}` using DNS-over-HTTPS.
-async fn fetch_dns_txt_records(resolver: &str, domain: &str) -> Result<Vec<String>> {
+pub(crate) async fn fetch_dns_txt_records(
+    client: &reqwest::Client,
+    resolver: &str,
+    domain: &str,
+) -> Result<TxtAnswer> {
     let name = record_owner(domain);
     let url = format!(
         "{}?name={}&type=TXT",
@@ -644,14 +673,14 @@ async fn fetch_dns_txt_records(resolver: &str, domain: &str) -> Result<Vec<Strin
         percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC)
     );
 
-    let client = reqwest::Client::new();
-    let resp = client
+    let lookup_failed = |e| HaiError::Provider(format!("DNS lookup failed: {e}"));
+    let mut resp = client
         .get(&url)
         .header("Accept", "application/dns-json")
         .timeout(LOOKUP_TIMEOUT)
         .send()
         .await
-        .map_err(|e| HaiError::Provider(format!("DNS lookup failed: {e}")))?;
+        .map_err(lookup_failed)?;
 
     if !resp.status().is_success() {
         return Err(HaiError::Provider(format!(
@@ -660,9 +689,14 @@ async fn fetch_dns_txt_records(resolver: &str, domain: &str) -> Result<Vec<Strin
         )));
     }
 
-    let body: serde_json::Value = resp
-        .json()
-        .await
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(lookup_failed)? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_DNS_ANSWER_BYTES {
+            return Err(HaiError::Provider("DNS response is too large".into()));
+        }
+    }
+    let body: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| HaiError::Provider(format!("Failed to parse DNS response: {e}")))?;
 
     // 0 is an answer, 3 means that the name does not exist. Anything else, such
@@ -683,7 +717,8 @@ async fn fetch_dns_txt_records(resolver: &str, domain: &str) -> Result<Vec<Strin
         }
     }
 
-    Ok(records)
+    let dnssec = body.get("AD").and_then(|ad| ad.as_bool()).unwrap_or(false);
+    Ok(TxtAnswer { records, dnssec })
 }
 
 /// The value of a TXT record as a resolver writes it. DNS holds a long value in
