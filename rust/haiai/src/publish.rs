@@ -32,7 +32,7 @@ use crate::email::{
 };
 use crate::error::{HaiError, Result};
 use crate::jacs_local::load_public_agent;
-use crate::key_format::{extract_public_key_bytes, normalize_public_key_pem};
+use crate::key_format::{canonical_public_key, extract_public_key_bytes, normalize_public_key_pem};
 
 const KEY_DOCUMENT_PATH: &str = "/.well-known/jacs-pubkey.json";
 const AGENT_LIST_PATH: &str = "/.well-known/agent-descriptions";
@@ -576,12 +576,13 @@ impl PublicIdentity {
                 ));
             }
         }
-        // JACS verifiers read base64 and PEM.
+        // JACS verifiers read base64 and PEM, both of the raw key and of its SPKI.
         let key = text("publicKey").trim();
         let key = if key.starts_with("-----BEGIN") {
             extract_public_key_bytes(key).ok()
         } else {
-            jacs::crypt::base64_decode(key).ok()
+            let decoded = jacs::crypt::base64_decode(key).ok();
+            decoded.and_then(|key| canonical_public_key(&key).ok())
         };
         if key.as_ref() != Some(&self.public.public_key) {
             return Err("holds another key than yours".into());
@@ -1725,11 +1726,19 @@ mod tests {
         }
 
         // These are fine: no card, a second agent in the list, a second record,
-        // the key as PEM, and a redirect within the domain.
+        // the key as PEM or as SPKI, and a redirect within the domain.
         let mut together = other_site.json(list)["items"].clone();
         let own_items = site.json(list)["items"].as_array().unwrap().clone();
         together.as_array_mut().unwrap().extend(own_items);
-        let pem = normalize_public_key_pem(&agent.identity.public.public_key);
+        let own_key = &agent.identity.public.public_key;
+        let pem = normalize_public_key_pem(own_key);
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json"))
+                .unwrap();
+        let spki = vectors["valid_spki"][0]["public_key_spki_der_base64"].as_str();
+        let mut spki = jacs::crypt::base64_decode(spki.unwrap()).unwrap();
+        spki.truncate(spki.len() - own_key.len());
+        spki.extend(own_key);
         let moved = Answer {
             status: 302,
             headers: vec![("Location", "/moved.json".into())],
@@ -1744,6 +1753,9 @@ mod tests {
             site.edited(list, |document| document["items"] = together),
             site.with_records(&[other_record, own_record]),
             site.edited(key, |document| document["publicKey"] = json!(pem)),
+            site.edited(key, |document| {
+                document["publicKey"] = json!(jacs::crypt::base64_encode(&spki))
+            }),
             moved,
         ] {
             let report = agent.check(&site).await;

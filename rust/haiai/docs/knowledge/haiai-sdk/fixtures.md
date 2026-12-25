@@ -12,7 +12,7 @@ Cross-language test fixtures used by Python, Node, and Go test suites.
 - `ffi_method_parity.json` - FFI method parity contract. Lists all 110 FFI methods across 16 categories. Python, Node, and Go tests enforce adapter coverage
 - `email_conformance.json` - Cross-SDK email conformance tests for EmailVerificationResultV2, content hash golden values, API contracts, FieldStatus enum, and error type mapping
 - `crypto_delegation_contract.json` - JACS-only crypto policy enforcement vectors (canonicalization, signing, verification)
-- `dns_record_vectors.json` - The DNS TXT record that publishes an agent's key: accepted and refused values for three algorithms, record sets, and the older haiai form. JACS tests the same file, so change it in both repositories together. It holds public keys only
+- `dns_record_vectors.json` - The DNS TXT record that publishes an agent's key: accepted and refused values, record sets, the older haiai form, keys in the form that OpenSSL writes (SPKI, also ES256), and keys that must be refused. JACS tests the same file, so change it in both repositories together. It holds public keys only
 - `error_contract.json` - Error codes, message patterns, and action hints across all SDKs
 - `path_escaping_contract.json` - URL path segment escaping test vectors for special characters
 - `security_regression_contract.json` - Security invariants that must never regress (no private key in register, fallback prevention, etc.)

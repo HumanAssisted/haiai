@@ -57,14 +57,22 @@ pub(crate) fn extract_public_key_bytes(pem: &str) -> crate::error::Result<Vec<u8
     canonical_public_key(&der)
 }
 
+/// The raw key that JACS verifies with, from a raw key or its
+/// SubjectPublicKeyInfo (SPKI, RFC 5280), the form of OpenSSL and most tools.
 #[cfg(feature = "jacs-crate")]
 pub(crate) fn canonical_public_key(bytes: &[u8]) -> crate::error::Result<Vec<u8>> {
     const ED25519_SPKI: &[u8] = &[
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
+    const PQ2025_SPKI: &[u8] = &[
+        0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+        0x03, 0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
+    ];
     match bytes.len() {
         32 | 2592 => Ok(bytes.to_vec()),
         44 if bytes.starts_with(ED25519_SPKI) => Ok(bytes[ED25519_SPKI.len()..].to_vec()),
+        2614 if bytes.starts_with(PQ2025_SPKI) => Ok(bytes[PQ2025_SPKI.len()..].to_vec()),
+        59 | 65 | 91 => es256_public_key(bytes),
         2689 | 2710 => jacs::crypt::decode_composite_public_key_bytes(bytes)
             .map_err(|_| crate::error::HaiError::Provider("invalid composite public key".into())),
         _ => Err(crate::error::HaiError::Provider(
@@ -73,9 +81,73 @@ pub(crate) fn canonical_public_key(bytes: &[u8]) -> crate::error::Result<Vec<u8>
     }
 }
 
+/// The uncompressed point of an ES256 key. JACS reads the key and checks that
+/// the point is on the curve; its public reader takes only SPKI.
+#[cfg(feature = "jacs-crate")]
+fn es256_public_key(bytes: &[u8]) -> crate::error::Result<Vec<u8>> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    const UNCOMPRESSED_SPKI: &[u8] = &[
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    let invalid = || crate::error::HaiError::Provider("invalid ES256 public key".into());
+    let spki = match bytes {
+        [0x04, ..] => [UNCOMPRESSED_SPKI, bytes].concat(),
+        _ => bytes.to_vec(),
+    };
+    let (x, y) = jacs::crypt::es256::jwk_xy_from_spki_pem(&normalize_public_key_pem(&spki))
+        .map_err(|_| invalid())?;
+    let mut point = vec![0x04];
+    for coordinate in [x, y] {
+        point.extend(URL_SAFE_NO_PAD.decode(coordinate).map_err(|_| invalid())?);
+    }
+    Ok(point)
+}
+
 #[cfg(test)]
 mod tests {
     use super::normalize_public_key_pem;
+
+    /// JACS and haiai read the same keys from the shared vectors.
+    #[cfg(feature = "jacs-crate")]
+    #[test]
+    fn every_form_of_a_key_gives_the_same_raw_key() {
+        use super::{canonical_public_key, extract_public_key_bytes};
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json"))
+                .unwrap();
+        let list = |name: &str| vectors[name].as_array().unwrap().clone();
+        let decoded = |value: &serde_json::Value| {
+            jacs::crypt::base64_decode(value.as_str().unwrap()).unwrap()
+        };
+        for agent in [list("valid"), list("valid_spki")].concat() {
+            let algorithm = &agent["algorithm"];
+            let raw = decoded(&agent["public_key_raw_base64"]);
+            let pem = agent["public_key_pem"].as_str().unwrap();
+            assert_eq!(extract_public_key_bytes(pem).unwrap(), raw, "{algorithm}");
+            assert_eq!(canonical_public_key(&raw).unwrap(), raw, "{algorithm}");
+            if let Some(der) = agent.get("public_key_spki_der_base64") {
+                let der = decoded(der);
+                assert_eq!(canonical_public_key(&der).unwrap(), raw, "{algorithm}");
+            }
+            if algorithm == "es256" {
+                // JACS also reads the SPKI of a compressed point.
+                let mut compressed = decoded(&agent["public_key_spki_der_base64"])[..26].to_vec();
+                (compressed[1], compressed[24]) = (0x39, 0x22);
+                compressed.push(2 + (raw[64] & 1));
+                compressed.extend(&raw[1..33]);
+                assert_eq!(canonical_public_key(&compressed).unwrap(), raw);
+                let mut not_on_the_curve = raw.clone();
+                not_on_the_curve[64] ^= 1;
+                assert!(canonical_public_key(&not_on_the_curve).is_err());
+            }
+        }
+        for key in list("refused_keys") {
+            let pem = key["public_key_pem"].as_str().unwrap();
+            assert!(extract_public_key_bytes(pem).is_err(), "{}", key["name"]);
+        }
+    }
 
     #[test]
     fn normalizes_raw_bytes_into_pem() {

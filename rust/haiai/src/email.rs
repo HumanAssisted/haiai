@@ -863,12 +863,20 @@ mod tests {
         let vectors = dns_vectors();
         let agents = vectors["valid"].as_array().unwrap();
         let agent = agents.iter().find(|a| a["algorithm"] == key_from).unwrap();
-        let public_key_pem = text(agent, "public_key_pem");
-        let domain = text(&vectors, "domain");
-        let resolver = resolver(domain, answer(values));
-        check_agent_dns(&resolver.url("/resolve"), domain, agent_id, public_key_pem)
+        check_dns_for_pem(values, agent_id, text(agent, "public_key_pem"))
             .await
             .unwrap()
+    }
+
+    async fn check_dns_for_pem(
+        values: &[&str],
+        agent_id: &str,
+        pem: &str,
+    ) -> Result<DnsRecordCheck> {
+        let vectors = dns_vectors();
+        let domain = text(&vectors, "domain");
+        let resolver = resolver(domain, answer(values));
+        check_agent_dns(&resolver.url("/resolve"), domain, agent_id, pem).await
     }
 
     #[tokio::test]
@@ -880,6 +888,28 @@ mod tests {
                 let check = check_dns(&[text(agent, form)], id, key).await;
                 assert_eq!(check, DnsRecordCheck::Verified, "{key} {form}");
             }
+        }
+        // The same record for a key in the form that OpenSSL writes.
+        for agent in vectors["valid_spki"].as_array().unwrap() {
+            for form in ["txt_value", "txt_value_hex", "txt_value_with_uri"] {
+                let (id, pem) = (text(agent, "agent_id"), text(agent, "public_key_pem"));
+                let check = check_dns_for_pem(&[text(agent, form)], id, pem).await;
+                let algorithm = &agent["algorithm"];
+                assert_eq!(
+                    check.unwrap(),
+                    DnsRecordCheck::Verified,
+                    "{algorithm} {form}"
+                );
+            }
+        }
+        let published = text(&vectors["valid"][0], "txt_value");
+        for key in vectors["refused_keys"].as_array().unwrap() {
+            let (id, pem) = (
+                text(&vectors["valid"][0], "agent_id"),
+                text(key, "public_key_pem"),
+            );
+            let check = check_dns_for_pem(&[published], id, pem).await;
+            assert!(check.is_err(), "{}: {check:?}", key["name"]);
         }
         for record in vectors["invalid"].as_array().unwrap() {
             let values = [text(record, "txt_value")];

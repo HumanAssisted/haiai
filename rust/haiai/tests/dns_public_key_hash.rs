@@ -87,10 +87,17 @@ fn text<'a>(entry: &'a Value, field: &str) -> &'a str {
     entry[field].as_str().unwrap_or_else(|| panic!("{field}"))
 }
 
+/// The agents of the file. `valid_spki` holds the same fields, with the key in
+/// the form that other tools write.
+fn agents(vectors: &Value) -> Vec<&Value> {
+    let lists = ["valid", "valid_spki"].map(|list| vectors[list].as_array().unwrap());
+    lists.into_iter().flatten().collect()
+}
+
 /// The raw key bytes of the agent with this algorithm.
 fn raw_key(vectors: &Value, algorithm: &str) -> Vec<u8> {
     use base64::Engine;
-    let agents = vectors["valid"].as_array().unwrap();
+    let agents = agents(vectors);
     let agent = agents.iter().find(|a| a["algorithm"] == algorithm).unwrap();
     base64::engine::general_purpose::STANDARD
         .decode(text(agent, "public_key_raw_base64"))
@@ -111,7 +118,7 @@ fn shared_vectors_hold_the_record_that_jacs_writes() {
         record_owner(DOMAIN),
         format!("{}.", text(&vectors, "record_name"))
     );
-    for agent in vectors["valid"].as_array().unwrap() {
+    for agent in agents(&vectors) {
         let id = text(agent, "agent_id");
         let key = raw_key(&vectors, text(agent, "algorithm"));
         let digest = pubkey_digest_b64(&key);
