@@ -1446,6 +1446,41 @@ impl HaiClient {
             .map_err(to_py_err)
     }
 
+    fn verify_agent_dns_record<'py>(
+        &self,
+        py: Python<'py>,
+        domain: String,
+        agent_id: String,
+        public_key_pem: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .verify_agent_dns_record(&domain, &agent_id, &public_key_pem)
+                .await
+                .map_err(to_py_err)
+        })
+    }
+
+    fn verify_agent_dns_record_sync(
+        &self,
+        py: Python,
+        domain: String,
+        agent_id: String,
+        public_key_pem: String,
+    ) -> PyResult<String> {
+        check_not_async()?;
+        let client = self.inner.clone();
+        py.detach(|| {
+            RT.block_on(async {
+                client
+                    .verify_agent_dns_record(&domain, &agent_id, &public_key_pem)
+                    .await
+            })
+        })
+        .map_err(to_py_err)
+    }
+
     // =========================================================================
     // Benchmarks
     // =========================================================================

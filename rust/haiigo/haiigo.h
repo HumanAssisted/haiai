@@ -116,6 +116,7 @@ char *hai_fetch_all_keys(HaiClientHandle handle, const char *jacs_id);
 char *hai_verify_document(HaiClientHandle handle, const char *document);
 char *hai_get_verification(HaiClientHandle handle, const char *agent_id);
 char *hai_verify_agent_document(HaiClientHandle handle, const char *request_json);
+char *hai_verify_agent_dns_record(HaiClientHandle handle, const char *domain, const char *agent_id, const char *public_key_pem);
 
 /* --------------------------------------------------------------------------
  * Benchmarks

@@ -74,19 +74,21 @@ func toPascalCase(s string) string {
 
 func TestFFIClientInterfaceHasAllFixtureMethods(t *testing.T) {
 	names := allFixtureMethodNames(loadParityFixture(t))
-	native := reflect.TypeOf((*FFIRegistrationClient)(nil)).Elem()
+	native := reflect.TypeOf((*FFIDNSClient)(nil)).Elem()
 	legacy := reflect.TypeOf((*FFIClient)(nil)).Elem()
+	// Later methods have their own interfaces, so custom clients keep compiling.
+	optional := map[string]bool{"ExportRegistrationIdentity": true, "VerifyAgentDnsRecord": true}
 	for _, name := range names {
 		if _, ok := native.MethodByName(name); !ok {
 			t.Errorf("native FFI missing fixture method %s", name)
 		}
 		_, required := legacy.MethodByName(name)
-		if required != (name != "ExportRegistrationIdentity") {
+		if required == optional[name] {
 			t.Errorf("unexpected legacy FFI requirement for %s", name)
 		}
 	}
 	// Close handles the client lifetime and has no fixture entry.
-	if native.NumMethod() != len(names)+1 || legacy.NumMethod() != len(names) {
+	if native.NumMethod() != len(names)+1 || legacy.NumMethod() != len(names)+1-len(optional) {
 		t.Errorf("FFI method counts differ from fixture: native=%d, legacy=%d, fixture=%d",
 			native.NumMethod(), legacy.NumMethod(), len(names))
 	}

@@ -619,6 +619,19 @@ impl HaiClient {
             .map_err(to_napi_err)
     }
 
+    #[napi]
+    pub async fn verify_agent_dns_record(
+        &self,
+        domain: String,
+        agent_id: String,
+        public_key_pem: String,
+    ) -> Result<String> {
+        self.inner
+            .verify_agent_dns_record(&domain, &agent_id, &public_key_pem)
+            .await
+            .map_err(to_napi_err)
+    }
+
     // =========================================================================
     // Benchmarks
     // =========================================================================

@@ -82,6 +82,7 @@ export function createMockFFI(overrides?: Partial<MockFFI>): FFIClientAdapter {
     verifyDocument: defaultReject,
     getVerification: defaultReject,
     verifyAgentDocument: defaultReject,
+    verifyAgentDnsRecord: defaultReject,
     // Attestations
     createAttestation: defaultReject,
     listAttestations: defaultReject,

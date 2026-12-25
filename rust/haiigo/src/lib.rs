@@ -750,6 +750,7 @@ ffi_method_str!(hai_fetch_all_keys, fetch_all_keys);
 ffi_method_str!(hai_verify_document, verify_document);
 ffi_method_str!(hai_get_verification, get_verification);
 ffi_method_str!(hai_verify_agent_document, verify_agent_document);
+ffi_method_str_three_args!(hai_verify_agent_dns_record, verify_agent_dns_record);
 
 // =============================================================================
 // FFI Methods — Benchmarks

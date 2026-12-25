@@ -592,6 +592,20 @@ def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
         thread.join(timeout=5)
 
 
+@pytest.mark.parametrize("entrypoint", ["sync", "async"])
+def test_dns_record_check_is_native(entrypoint):
+    """Rust refuses a broken key before any DNS lookup."""
+    from haiai._ffi_adapter import AsyncFFIAdapter, FFIAdapter
+    from haiai.errors import HaiError
+
+    record = ("agent.example.com", "agent-1", "not a public key")
+    with pytest.raises(HaiError, match="PUBLIC KEY"):
+        if entrypoint == "async":
+            asyncio.run(AsyncFFIAdapter("{}").verify_agent_dns_record(*record))
+        else:
+            FFIAdapter("{}").verify_agent_dns_record(*record)
+
+
 def _unverified_request_auth_claims(header: str) -> dict[str, Any]:
     """Inspect transport fields only; cryptographic verification stays in JACS."""
     assert re.fullmatch(r"JACS v2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", header)

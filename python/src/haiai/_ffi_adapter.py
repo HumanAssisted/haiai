@@ -594,6 +594,17 @@ class FFIAdapter:
         except RuntimeError as err:
             raise map_ffi_error(err) from err
 
+    def verify_agent_dns_record(
+        self, domain: str, agent_id: str, public_key_pem: str
+    ) -> dict[str, Any]:
+        try:
+            raw = self._native.verify_agent_dns_record_sync(
+                domain, agent_id, public_key_pem
+            )
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
     # --- Benchmarks ---
 
     def benchmark(
@@ -1470,6 +1481,17 @@ class AsyncFFIAdapter:
     async def verify_agent_document(self, request_json: str) -> dict[str, Any]:
         try:
             raw = await self._native.verify_agent_document(request_json)
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
+    async def verify_agent_dns_record(
+        self, domain: str, agent_id: str, public_key_pem: str
+    ) -> dict[str, Any]:
+        try:
+            raw = await self._native.verify_agent_dns_record(
+                domain, agent_id, public_key_pem
+            )
             return json.loads(raw)
         except RuntimeError as err:
             raise map_ffi_error(err) from err

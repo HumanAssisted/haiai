@@ -4,7 +4,7 @@ package haiai
 
 import "github.com/HumanAssisted/haiai-go/ffi"
 
-var _ FFIRegistrationClient = (*ffi.Client)(nil)
+var _ FFIDNSClient = (*ffi.Client)(nil)
 
 // newFFIClientFromConfig creates a real FFI client from the config JSON.
 // This version is compiled when CGo is enabled and libhaiigo is available.

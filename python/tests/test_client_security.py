@@ -378,6 +378,43 @@ def test_public_key_hash_delegates_to_jacs_base64_api(
     assert calls == ["UEVNDQo="]
 
 
+@pytest.mark.parametrize("verified", [True, False])
+def test_verify_agent_reads_dns_through_rust(
+    verified: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from haiai.client import HaiClient, verify_agent
+
+    calls: list[tuple[str, str, str]] = []
+
+    class MockAdapter:
+        def verify_agent_dns_record(
+            self, domain: str, agent_id: str, public_key_pem: str
+        ) -> dict[str, Any]:
+            calls.append((domain, agent_id, public_key_pem))
+            return {"verified": verified, "message": "what Rust says"}
+
+    client = HaiClient()
+    client._ffi = MockAdapter()  # type: ignore[assignment]
+    monkeypatch.setattr("haiai.client._client", client)
+    monkeypatch.setattr("haiai.client.canonicalize_json", json.dumps)
+    monkeypatch.setattr("haiai.signing.verify_string", lambda *_args: True)
+    document = {
+        "jacsId": "agent-1",
+        "jacsDomain": "agent.example.com",
+        "jacsPublicKey": "PEM",
+        "jacsSignature": {"signature": "c2lnbmF0dXJl"},
+    }
+
+    result = verify_agent(document, min_level=2)
+
+    assert calls == [("agent.example.com", "agent-1", "PEM")]
+    assert result.dns_valid is verified
+    assert result.valid is verified
+    assert result.level_name == ("domain" if verified else "basic")
+    message = "_v1.agent.jacs.agent.example.com: what Rust says"
+    assert (message in result.errors) is not verified
+
+
 def test_register_new_agent_prints_ffi_dns_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

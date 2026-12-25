@@ -38,6 +38,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { JacsAgent } from '@hai.ai/jacs';
 import { HaiClient, HYBRID_ALGORITHM } from '../src/client.js';
+import { FFIClientAdapter } from '../src/ffi-client.js';
 import { TEST_PASSWORD } from './setup.js';
 
 const dynamicRequire = createRequire(import.meta.url);
@@ -397,6 +398,13 @@ describeWhenAvailable('haiinpm native FFI smoke test', () => {
       rmSync(workdir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('verifyAgentDnsRecord refuses a broken key in Rust, before any DNS lookup', async () => {
+    const native = new FFIClientAdapter('{}');
+    await expect(
+      native.verifyAgentDnsRecord('agent.example.com', 'agent-1', 'not a public key'),
+    ).rejects.toThrow('PUBLIC KEY');
+  });
 
   it(
     'buildRequestAuthHeader carries binary bytes through the public native facade',

@@ -2908,40 +2908,18 @@ def _compute_public_key_hash(pem: str) -> str:
     return _hash_public_key_base64(pem_b64)
 
 
-def _verify_dns(domain: str, public_key_pem: str) -> tuple[bool, str]:
-    """Verify DNS TXT record for Level 2 domain verification."""
-    try:
-        import dns.resolver
-    except ImportError:
-        return False, "dnspython not installed (pip install jacs[dns])"
+def _verify_dns(domain: str, agent_id: str, public_key_pem: str) -> tuple[bool, str]:
+    """Verify the DNS TXT record for Level 2 domain verification.
 
+    The Rust SDK looks the record up and reads it, so Python accepts the same
+    records as the other languages.
+    """
     try:
-        expected_hash = _compute_public_key_hash(public_key_pem)
+        ffi = _get_client()._get_ffi()
+        check = ffi.verify_agent_dns_record(domain, agent_id, public_key_pem)
     except Exception as exc:
-        return False, str(exc)
-    record_name = f"_v1.agent.jacs.{domain}"
-
-    try:
-        answers = dns.resolver.resolve(record_name, "TXT")
-        for rdata in answers:
-            txt_value = rdata.to_text().strip('"')
-            parts = [part.strip() for part in txt_value.split(";")]
-            values = [
-                part.removeprefix("jacs_public_key_hash=").strip()
-                for part in parts
-                if part.startswith("jacs_public_key_hash=")
-            ]
-            if expected_hash in values:
-                return True, f"DNS TXT record matches at {record_name}"
-        return False, f"DNS TXT record found at {record_name} but no matching hash"
-    except dns.resolver.NXDOMAIN:
-        return False, f"No DNS record found at {record_name}"
-    except dns.resolver.NoAnswer:
-        return False, f"No TXT record at {record_name}"
-    except dns.exception.Timeout:
-        return False, f"DNS lookup timed out for {record_name}"
-    except Exception as e:
-        return False, f"DNS lookup failed: {e}"
+        return False, f"DNS verification failed: {exc}"
+    return check["verified"], f"_v1.agent.jacs.{domain}: {check['message']}"
 
 
 # ---------------------------------------------------------------------------
@@ -3025,7 +3003,7 @@ def verify_agent(
     # Level 2: DNS verification
     domain = doc.get("jacsDomain", "") or require_domain or ""
     if jacs_valid and domain and pub_key_pem:
-        dns_valid, dns_msg = _verify_dns(domain, pub_key_pem)
+        dns_valid, dns_msg = _verify_dns(domain, agent_id, pub_key_pem)
         if not dns_valid:
             errors.append(dns_msg)
 

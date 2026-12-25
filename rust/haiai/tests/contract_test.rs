@@ -352,7 +352,7 @@ fn ffi_method_parity_includes_media_local_section() {
 }
 
 #[test]
-fn ffi_method_parity_total_count_is_112() {
+fn ffi_method_parity_total_count_is_113() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/ffi_method_parity.json");
     let raw =
@@ -362,7 +362,7 @@ fn ffi_method_parity_total_count_is_112() {
     let total = val["total_method_count"]
         .as_u64()
         .expect("total_method_count must be a number");
-    assert_eq!(total, 112, "count must include paired identity export");
+    assert_eq!(total, 113, "count must include the DNS record check");
     assert!(val["methods"]["jacs_delegation"]
         .as_array()
         .unwrap()

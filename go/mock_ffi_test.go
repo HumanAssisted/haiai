@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-var _ FFIRegistrationClient = (*mockFFIClient)(nil)
+var _ FFIDNSClient = (*mockFFIClient)(nil)
 
-// mockFFIClient implements FFIRegistrationClient by delegating to an httptest.Server.
+// mockFFIClient implements FFIDNSClient by delegating to an httptest.Server.
 // This bridges the old httptest-based tests with the new FFI-based client.
 type mockFFIClient struct {
 	// httpHandler is called for each FFI method; the mock routes the method
@@ -434,6 +434,10 @@ func (m *mockFFIClient) GetVerification(agentID string) (json.RawMessage, error)
 
 func (m *mockFFIClient) VerifyAgentDocument(requestJSON string) (json.RawMessage, error) {
 	return m.doPostNoAuth("/api/v1/agents/verify", json.RawMessage(requestJSON))
+}
+
+func (m *mockFFIClient) VerifyAgentDnsRecord(domain, agentID, publicKeyPEM string) (json.RawMessage, error) {
+	return nil, fmt.Errorf("mock: VerifyAgentDnsRecord not implemented")
 }
 
 // --- Benchmarks ---

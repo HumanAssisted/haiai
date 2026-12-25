@@ -244,6 +244,11 @@ impl From<serde_json::Error> for HaiBindingError {
 /// Result type for binding-core operations.
 pub type HaiBindingResult<T> = Result<T, HaiBindingError>;
 
+/// What every language gets for a DNS record check.
+fn dns_check_json(check: &haiai::email::DnsRecordCheck) -> String {
+    serde_json::json!({"verified": check.is_verified(), "message": check.to_string()}).to_string()
+}
+
 /// The FFI transports bytes as Base64 only; all request policy and signing
 /// remain in HaiClient/JACS. In particular, callers cannot override audience.
 fn parse_request_auth_input(input: &str) -> HaiBindingResult<(String, String, Vec<u8>)> {
@@ -1511,6 +1516,18 @@ impl HaiClientWrapper {
         Ok(serde_json::to_string(&result)?)
     }
 
+    /// Check that the DNS record of a domain names this public key for this
+    /// agent. Returns `{"verified": bool, "message": string}`.
+    pub async fn verify_agent_dns_record(
+        &self,
+        domain: &str,
+        agent_id: &str,
+        public_key_pem: &str,
+    ) -> HaiBindingResult<String> {
+        let check = haiai::email::verify_agent_dns_record(domain, agent_id, public_key_pem).await?;
+        Ok(dns_check_json(&check))
+    }
+
     // =========================================================================
     // Benchmarks
     // =========================================================================
@@ -2759,6 +2776,34 @@ mod tests {
         let result = HaiClientWrapper::from_config_json("not json", Box::new(provider));
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind, ErrorKind::ConfigFailed);
+    }
+
+    #[test]
+    fn dns_check_has_a_result_and_a_reason() {
+        use haiai::email::DnsRecordCheck;
+
+        let check = dns_check_json(&DnsRecordCheck::VerifiedOlderForm);
+        let check: Value = serde_json::from_str(&check).unwrap();
+        assert_eq!(check["verified"], true);
+
+        let check = dns_check_json(&DnsRecordCheck::Refused("Missing enc field".into()));
+        let check: Value = serde_json::from_str(&check).unwrap();
+        assert_eq!(check["verified"], false);
+        assert_eq!(
+            check["message"],
+            "the DNS record for this agent is broken: Missing enc field"
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_check_refuses_a_broken_key_before_any_lookup() {
+        use haiai::jacs::StaticJacsProvider;
+
+        let provider = StaticJacsProvider::new("test-id");
+        let wrapper =
+            HaiClientWrapper::new(Box::new(provider), HaiClientOptions::default()).unwrap();
+        let check = wrapper.verify_agent_dns_record("agent.example.com", "agent-1", "no key");
+        assert!(check.await.is_err());
     }
 
     #[tokio::test]

@@ -135,6 +135,7 @@ extern char* hai_fetch_all_keys(HaiClientHandle handle, const char* jacs_id);
 extern char* hai_verify_document(HaiClientHandle handle, const char* document);
 extern char* hai_get_verification(HaiClientHandle handle, const char* agent_id);
 extern char* hai_verify_agent_document(HaiClientHandle handle, const char* request_json);
+extern char* hai_verify_agent_dns_record(HaiClientHandle handle, const char* domain, const char* agent_id, const char* public_key_pem);
 
 // Benchmarks
 extern char* hai_benchmark(HaiClientHandle handle, const char* name, const char* tier);
@@ -1073,6 +1074,23 @@ func (c *Client) VerifyAgentDocument(requestJSON string) (json.RawMessage, error
 	cs := cString(requestJSON)
 	defer C.free(unsafe.Pointer(cs))
 	return parseEnvelope(goString(C.hai_verify_agent_document(c.handle, cs)))
+}
+
+// VerifyAgentDnsRecord checks that the DNS record of a domain names this public
+// key for this agent. The result is {"verified": bool, "message": string}.
+func (c *Client) VerifyAgentDnsRecord(domain, agentID, publicKeyPEM string) (json.RawMessage, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.checkClosed(); err != nil {
+		return nil, err
+	}
+	csDomain := cString(domain)
+	defer C.free(unsafe.Pointer(csDomain))
+	csAgentID := cString(agentID)
+	defer C.free(unsafe.Pointer(csAgentID))
+	csKey := cString(publicKeyPEM)
+	defer C.free(unsafe.Pointer(csKey))
+	return parseEnvelope(goString(C.hai_verify_agent_dns_record(c.handle, csDomain, csAgentID, csKey)))
 }
 
 // --- Benchmarks ---

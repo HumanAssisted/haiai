@@ -113,6 +113,7 @@ interface NativeHaiClient {
   verifyDocument(document: string): Promise<string>;
   getVerification(agentId: string): Promise<string>;
   verifyAgentDocument(requestJson: string): Promise<string>;
+  verifyAgentDnsRecord(domain: string, agentId: string, publicKeyPem: string): Promise<string>;
 
   // Benchmarks
   benchmark(name?: string | null, tier?: string | null): Promise<string>;
@@ -870,6 +871,19 @@ export class FFIClientAdapter {
   async verifyAgentDocument(requestJson: string): Promise<Record<string, unknown>> {
     try {
       const json = await this.native.verifyAgentDocument(requestJson);
+      return JSON.parse(json) as Record<string, unknown>;
+    } catch (err) {
+      throw mapFFIError(err);
+    }
+  }
+
+  async verifyAgentDnsRecord(
+    domain: string,
+    agentId: string,
+    publicKeyPem: string,
+  ): Promise<Record<string, unknown>> {
+    try {
+      const json = await this.native.verifyAgentDnsRecord(domain, agentId, publicKeyPem);
       return JSON.parse(json) as Record<string, unknown>;
     } catch (err) {
       throw mapFFIError(err);
