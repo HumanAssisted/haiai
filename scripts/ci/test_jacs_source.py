@@ -10,8 +10,14 @@ import unittest
 
 CHECK = Path(__file__).with_name("check_jacs_source.sh")
 NATIVE_CRATES = (
-    "jacs-media", "jacs", "binding-core", "jacs-mcp", "jacs-cli",
-    "jacspy", "jacsnpm", "jacsgo/lib",
+    "jacs-media",
+    "jacs",
+    "binding-core",
+    "jacs-mcp",
+    "jacs-cli",
+    "jacspy",
+    "jacsnpm",
+    "jacsgo/lib",
 )
 
 
@@ -31,9 +37,19 @@ class JacsSourceCheck(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.check_output(
-            ["git", "-c", "user.name=Source fixture", "-c",
-             "user.email=source@example.test", "-c", "commit.gpgsign=false",
-             "-C", str(self.source), *args], text=True,
+            [
+                "git",
+                "-c",
+                "user.name=Source fixture",
+                "-c",
+                "user.email=source@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "-C",
+                str(self.source),
+                *args,
+            ],
+            text=True,
         )
 
     def write_manifest(self, crate, version):
@@ -45,11 +61,22 @@ class JacsSourceCheck(unittest.TestCase):
         path = self.source / "archive/native/jacsnpm/package.json"
         path.write_text(json.dumps({"name": "@hai.ai/jacs", "version": version}))
 
-    def check(self, *, ref=None, core="0.14.0", npm="0.13.0", native="0.13.0", source=True):
+    def check(
+        self, *, ref=None, core="0.14.0", npm="0.13.0", native="0.13.0", source=True
+    ):
         return subprocess.run(
-            ["bash", str(CHECK), ref or self.ref, native,
-             str(self.source) if source else "", core, npm],
-            capture_output=True, text=True, check=False,
+            [
+                "bash",
+                str(CHECK),
+                ref or self.ref,
+                native,
+                str(self.source) if source else "",
+                core,
+                npm,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
 
     def assert_refused(self, result, reason):
@@ -87,28 +114,54 @@ class JacsSourceCheck(unittest.TestCase):
         result = self.check(core="0.15.0", npm="0.15.0", native="0.15.0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.write_manifest("archive/native/jacs-mcp", "0.13.0")
-        self.assert_refused(self.check(core="0.15.0", npm="0.15.0", native="0.15.0"),
-                            "jacs-mcp version 0.13.0")
+        self.assert_refused(
+            self.check(core="0.15.0", npm="0.15.0", native="0.15.0"),
+            "jacs-mcp version 0.13.0",
+        )
 
     def test_refuses_invalid_npm_configuration_without_checkout(self):
         for version in ("", "latest", "0.15"):
             with self.subTest(version=version):
-                self.assert_refused(self.check(npm=version, source=False), "invalid expected JACS npm version")
+                self.assert_refused(
+                    self.check(npm=version, source=False),
+                    "invalid expected JACS npm version",
+                )
 
     def test_make_checks_node_against_npm_version_independently(self):
         root = CHECK.parents[2]
-        base = ["make", "check-jacs-versions", "JACS_RUST=0.13.0",
-                "JACS_RUST_CLI=0.13.0", "JACS_RUST_MCP=0.13.0",
-                "JACS_PYTHON=0.13.0", "JACS_CI_VERSION=0.13.0",
-                "JACS_NODE=file:local", "JACS_CI_NPM_VERSION=0.15.0",
-                "JACS_CI_CORE_VERSION=0.15.0", "JACS_SOURCE_DIR="]
-        accepted = subprocess.run(base + ["JACS_NODE_PROD=0.15.0"], cwd=root,
-                                  capture_output=True, text=True, check=False)
+        base = [
+            "make",
+            "check-jacs-versions",
+            "JACS_RUST=0.13.0",
+            "JACS_RUST_CLI=0.13.0",
+            "JACS_RUST_MCP=0.13.0",
+            "JACS_PYTHON=0.13.0",
+            "JACS_CI_VERSION=0.13.0",
+            "JACS_NODE=file:local",
+            "JACS_CI_NPM_VERSION=0.15.0",
+            "JACS_CI_CORE_VERSION=0.15.0",
+            "JACS_SOURCE_DIR=",
+        ]
+        accepted = subprocess.run(
+            base + ["JACS_NODE_PROD=0.15.0"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        refused = subprocess.run(base + ["JACS_NODE_PROD=0.13.0"], cwd=root,
-                                 capture_output=True, text=True, check=False)
+        refused = subprocess.run(
+            base + ["JACS_NODE_PROD=0.13.0"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("CI npm version (0.15.0) != node production dependency (0.13.0)", refused.stdout)
+        self.assertIn(
+            "CI npm version (0.15.0) != node production dependency (0.13.0)",
+            refused.stdout,
+        )
 
     def test_refuses_core_version_drift(self):
         self.write_manifest("jacs-core", "0.13.0")
@@ -129,7 +182,9 @@ class JacsSourceCheck(unittest.TestCase):
         self.assert_refused(self.check(ref="0" * 40), "does not match")
 
     def test_refuses_floating_source_ref(self):
-        self.assert_refused(self.check(ref="main"), "JACS_REF must be a full commit SHA")
+        self.assert_refused(
+            self.check(ref="main"), "JACS_REF must be a full commit SHA"
+        )
 
     def test_refuses_invalid_core_configuration_without_checkout(self):
         for core in ("", "latest", "0.14"):
@@ -148,7 +203,9 @@ class JacsSourceCheck(unittest.TestCase):
         self.write_manifest("jacs-core", "0.13.0")
         result = subprocess.run(
             ["bash", str(CHECK), self.ref, "0.13.0", str(self.source)],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
