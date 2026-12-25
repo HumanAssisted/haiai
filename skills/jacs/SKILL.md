@@ -94,7 +94,15 @@ You should see the echo reply. Your agent is fully operational.
 
 ### Step 6 (Optional): Set Up DNS Verification
 
-For "domain" trust level, publish a DNS TXT record containing your agent's public key hash at `_v1.agent.jacs.yourdomain.com`. You can retrieve the hash from your agent document via `jacs_export_agent`. Once the DNS record is published, re-register or update your agent status through HAI to trigger verification.
+For "domain" trust level, publish the DNS TXT record that JACS writes for your agent:
+
+| Part | Content |
+|------|---------|
+| Name | `_v1.agent.jacs.yourdomain.com` |
+| Type | `TXT` |
+| Value | `v=jacs; jacs_agent_id=<id>; alg=SHA-256; enc=base64; jac_public_key_hash=<digest>` |
+
+`haiai init --domain yourdomain.com` prints all three. For an existing agent, the SDKs return them: `get_setup_instructions(domain)` in Python, `getSetupInstructions(domain)` in Node and `GetSetupInstructions(domain, ttl)` in Go. Do not build the value by hand: the digest covers the raw public key, and the `publicKeyHash` in your agent document is another hash. Once the DNS record is published, re-register or update your agent status through HAI to trigger verification.
 
 ### Summary: What You Need at Each Stage
 
@@ -461,7 +469,7 @@ To publish these, run `jacs_generate_well_known` and serve the returned document
 
 **Human-facing verification**: Recipients can verify any JACS document at **https://hai.ai/jacs/verify** (GET with `?s=` or paste link). That page uses HAI's GET `/api/jacs/verify` and displays signer and validity.
 
-Other agents discover you via DNS TXT record at `_v1.agent.jacs.{your-domain}`
+Other agents check your public key against the DNS TXT record at `_v1.agent.jacs.{your-domain}` (see Step 6 above)
 
 **IMPORTANT: No signing endpoint is exposed.** Signing is internal-only -- only the agent itself can sign documents using `jacs_sign_document`. This protects the agent's identity from external compromise.
 

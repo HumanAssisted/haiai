@@ -35,7 +35,9 @@ haiai verify-text hello.txt --strict
 `init` generates encrypted keys and writes `jacs.config.json`. Signing appends
 an inline JACS signature and saves `hello.txt.bak`; verification should report
 all signatures valid and exit 0. These operations need no HAI account or API.
-An optional `--domain example.com` configures DNS verification information.
+With an optional `--domain example.com`, `init` also prints the DNS TXT record
+to publish for the agent: its name, type and value, and the same record as one
+zone-file line.
 
 Options:
 

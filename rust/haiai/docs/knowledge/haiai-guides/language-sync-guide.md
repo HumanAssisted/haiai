@@ -48,11 +48,15 @@ Missing cryptographic binding support must fail with an actionable dependency
 error. Do not substitute local crypto or treat a test mock as runtime support.
 See [ADR 0001](adr/0001-crypto-delegation-to-jacs.md).
 
+The DNS record of an agent has one contract, `fixtures/dns_record_vectors.json`,
+which JACS tests too. All SDKs take the record from JACS and check it with the
+JACS reader in Rust. The older haiai form (`v=hai.ai`) is still accepted, never
+written.
+
 This ownership rule does not establish discovery parity. Rust/Go A2A bundle
-builders and Go DNS generation still construct legacy material; the Rust DNS
-verifier also uses a legacy field/digest contract. Those paths must not be
-described as producing the current JACS-bound discovery bundle until they pass
-the canonical JACS verification contract. Discovery parity belongs to I3.
+builders still construct legacy material. Those paths must not be described as
+producing the current JACS-bound discovery bundle until they pass the canonical
+JACS verification contract. Discovery parity belongs to I3.
 
 Agreement v2 inspection is also bounded: `mathematicalChecksValid` reports the
 mathematical checks; `valid` and `policyAccepted` remain `false`, with

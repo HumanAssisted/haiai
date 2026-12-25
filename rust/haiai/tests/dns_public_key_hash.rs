@@ -2,11 +2,14 @@
 //! PEM via JACS's canonical helper, not by recomputing SHA-256 locally.
 //!
 //! The previous local implementation used `base64(sha256(pem.as_bytes()))`,
-//! which does not match the values JACS publishes — JACS does
+//! which does not match the JACS helper — JACS does
 //! `lowercase_hex(sha256(BOM-detect-utf8(pem).trim().replace("\r","")))`.
-//! Every legitimate agent's `jacs_public_key_hash=` DNS TXT record was being
-//! silently rejected. This test asserts the algorithm we now use is the same
-//! one JACS publishes, and that it is robust to CRLF vs LF line endings.
+//! Every `jacs_public_key_hash=` DNS TXT record in the older haiai form was
+//! being silently rejected. This test asserts the algorithm we now use is the
+//! one in JACS, and that it is robust to CRLF vs LF line endings.
+//!
+//! The record that JACS writes holds another digest, over the raw key bytes.
+//! The tests with the shared vectors below cover it.
 
 #![cfg(feature = "jacs-crate")]
 
