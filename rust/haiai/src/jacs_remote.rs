@@ -2537,6 +2537,7 @@ mod tests {
     fn save_memory_reads_memory_md_when_no_arg() {
         // Tests the file-fallback path. Verifies behavior without HTTP — the
         // store_typed_doc helper reads MEMORY.md if `content` is None.
+        let _guard = crate::test_support::env_lock();
         let dir = tempfile::tempdir().expect("tmp");
         let prev_cwd = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(dir.path()).expect("chdir");

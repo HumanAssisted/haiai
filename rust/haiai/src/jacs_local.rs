@@ -3078,6 +3078,8 @@ mod tests {
 
     #[test]
     fn real_paths_can_be_compared() {
+        // Another test changes the working folder.
+        let _guard = crate::test_support::env_lock();
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         let missing = "no-such-folder/keys";
         assert_eq!(real_path(Path::new(missing)).unwrap(), here.join(missing));
