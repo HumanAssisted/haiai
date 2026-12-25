@@ -3845,10 +3845,11 @@ mod tests {
             );
         }
         let summary = val.get("summary").unwrap();
-        // 55 base + 11 agreement + 26 jacs_document_store methods = 92 async methods.
-        assert_eq!(summary["async_methods"].as_u64(), Some(92));
+        // 55 base + 2 DNS record + 11 agreement + 26 jacs_document_store methods
+        // = 94 async methods.
+        assert_eq!(summary["async_methods"].as_u64(), Some(94));
         // Includes context-aware request auth and the paired enrollment export.
-        assert_eq!(summary["total_public_methods"].as_u64(), Some(121));
+        assert_eq!(summary["total_public_methods"].as_u64(), Some(123));
     }
 
     #[tokio::test]
