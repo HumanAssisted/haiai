@@ -40,6 +40,7 @@ package ffi
 
 /*
 #cgo LDFLAGS: -lhaiigo
+#include <stdint.h>
 #include <stdlib.h>
 
 // Handle management

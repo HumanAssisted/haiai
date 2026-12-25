@@ -1934,13 +1934,21 @@ mod tests {
         let root = &agent.root;
         let refused = |out: PathBuf| {
             let error = agent.identity.publish(&out, None).unwrap_err();
-            assert!(error.to_string().contains("private"), "{error}");
+            // Not just "private", which is in every temporary path on macOS.
+            assert!(
+                error.to_string().contains("the second is private"),
+                "{error}"
+            );
         };
         refused(root.clone());
         refused(root.join("keys"));
         refused(root.join("data/new/folder"));
-        refused(root.join("public/../keys"));
+        // No folder can be reached through a missing one, which is another reason.
+        let through_missing = root.join("public/../keys");
+        let error = agent.identity.publish(&through_missing, None).unwrap_err();
+        assert!(error.to_string().contains("not a usable folder"), "{error}");
         fs::create_dir(root.join("public")).unwrap();
+        refused(root.join("public/../keys"));
         refused(root.join("public/../keys/new"));
         refused(root.parent().unwrap().to_path_buf());
         assert!(!root.join("keys/.well-known").exists());
