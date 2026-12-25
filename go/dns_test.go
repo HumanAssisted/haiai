@@ -32,11 +32,12 @@ func loadDNSVectors(t *testing.T) (domain, recordName string, valid []dnsVectorA
 		Domain     string           `json:"domain"`
 		RecordName string           `json:"record_name"`
 		Valid      []dnsVectorAgent `json:"valid"`
+		ValidSPKI  []dnsVectorAgent `json:"valid_spki"`
 	}
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatalf("decode DNS vectors: %v", err)
 	}
-	return vectors.Domain, vectors.RecordName, vectors.Valid
+	return vectors.Domain, vectors.RecordName, append(vectors.Valid, vectors.ValidSPKI...)
 }
 
 func TestGetSetupInstructionsReturnsTheNativeRecord(t *testing.T) {
@@ -73,21 +74,55 @@ func TestGetSetupInstructionsReturnsTheNativeRecord(t *testing.T) {
 }
 
 // An agent document holds no public key, so no record made from it can match.
-func TestGetDnsRecordNamesTheWorkingCall(t *testing.T) {
+func TestGetDnsRecordNeedsTheKey(t *testing.T) {
 	domain, _, valid := loadDNSVectors(t)
+	document := agentDocumentWithKey(valid[0])
+	delete(document, "jacsPublicKey")
+	agentJSON, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := GetDnsRecord(string(agentJSON), domain, 0)
+	if record != "" || err == nil || !strings.Contains(err.Error(), "Client.ExportAgentDocumentWithKey") {
+		t.Errorf("expected an error that names the source of the key, got %q and %v", record, err)
+	}
+	if _, err := GetDnsRecord("not-json", domain, 0); err == nil {
+		t.Error("expected an error for invalid JSON")
+	}
+}
+
+// clientForAgent is a client whose native signer holds an agent of the vectors.
+func clientForAgent(t *testing.T, agent dnsVectorAgent) *Client {
+	t.Helper()
+	document := agentDocumentWithKey(agent)
+	delete(document, "jacsPublicKey")
+	agentJSON, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Client{jacsID: agent.AgentID, ffi: &mockFFIClient{
+		exportRegistrationIdentityFn: func() (json.RawMessage, error) {
+			return json.Marshal(map[string]string{
+				"agent_json":     string(agentJSON),
+				"public_key_pem": agent.PublicKeyPEM,
+			})
+		},
+	}}
+}
+
+func TestExportedDocumentGivesTheKeyDocument(t *testing.T) {
+	_, _, valid := loadDNSVectors(t)
 	for _, agent := range valid {
-		document, err := json.Marshal(map[string]interface{}{
-			"jacsId":        agent.AgentID,
-			"jacsSignature": map[string]string{"publicKeyHash": agent.PublicKeyHash},
-		})
+		document, err := clientForAgent(t, agent).ExportAgentDocumentWithKey()
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("ExportAgentDocumentWithKey: %v", err)
 		}
-		for _, agentJSON := range []string{string(document), "not-json"} {
-			record, err := GetDnsRecord(agentJSON, domain, 0)
-			if record != "" || err == nil || !strings.Contains(err.Error(), "Client.GetSetupInstructions") {
-				t.Errorf("expected an error that names the working call, got %q and %v", record, err)
-			}
+		result, err := GetWellKnownJson(document)
+		if err != nil {
+			t.Fatalf("GetWellKnownJson: %v", err)
+		}
+		if result["publicKey"] != agent.PublicKeyPEM || result["agentId"] != agent.AgentID {
+			t.Errorf("unexpected key document: %v", result)
 		}
 	}
 }
@@ -188,7 +223,7 @@ func TestGetWellKnownJsonMissingField(t *testing.T) {
 		delete(document, field)
 		_, err := wellKnownJSON(t, document)
 		if err == nil || !strings.Contains(err.Error(), "gives no "+name+".") ||
-			!strings.Contains(err.Error(), "Client.ExportRegistrationIdentity") {
+			!strings.Contains(err.Error(), "Client.ExportAgentDocumentWithKey") {
 			t.Errorf("expected an error about %s, got %v", name, err)
 		}
 	}

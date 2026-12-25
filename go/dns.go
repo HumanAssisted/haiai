@@ -13,16 +13,42 @@ func getStringField(doc map[string]interface{}, key string) string {
 	return ""
 }
 
-// GetDnsRecord always returns an error. A DNS record holds a digest of the raw
-// public key, and an agent document holds no public key, so no record built from
-// the document alone can match the agent.
+// missingFieldError says how to complete an agent document.
+func missingFieldError(field string) error {
+	return newErrorWithAction(ErrKeyNotFound,
+		"Client.ExportAgentDocumentWithKey returns a complete document",
+		"the agent document gives no %s", field)
+}
+
+// GetDnsRecord returns the DNS record of an agent as one zone-file line:
+// _v1.agent.jacs.<domain>. <ttl> IN TXT "v=jacs; ...". If ttl is 0, it defaults
+// to 3600. JACS builds the record, so this needs cgo and libhaiigo.
 //
-// Deprecated: use [Client.GetSetupInstructions], or the DNSOwner and
-// DNSRecordValue fields of [RegisterResult].
+// The record holds a digest of the raw public key. The agentJSON should be a
+// serialized JACS agent document with the agent's PEM key added as
+// "jacsPublicKey", because the document alone holds no public key.
+// [Client.ExportAgentDocumentWithKey] returns such a document. For the loaded
+// agent, [Client.GetSetupInstructions] also gives the parts of the record.
 func GetDnsRecord(agentJSON string, domain string, ttl uint32) (string, error) {
-	return "", newErrorWithAction(ErrKeyNotFound,
-		"Use Client.GetSetupInstructions(domain, ttl) for the DNS record of the loaded agent",
-		"an agent document holds no public key, which the DNS record needs")
+	var doc map[string]interface{}
+	if err := json.Unmarshal([]byte(agentJSON), &doc); err != nil {
+		return "", fmt.Errorf("failed to parse agent JSON: %w", err)
+	}
+	if getStringField(doc, "jacsPublicKey") == "" {
+		return "", missingFieldError("jacsPublicKey")
+	}
+	if ttl == 0 {
+		ttl = 3600
+	}
+	raw, err := dnsRecordForDocument(agentJSON, domain, ttl)
+	if err != nil {
+		return "", wrapError(ErrJacsOpFailed, err, "no DNS record for the agent document")
+	}
+	var record string
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return "", wrapError(ErrInvalidResponse, err, "failed to decode the DNS record")
+	}
+	return record, nil
 }
 
 // GetWellKnownJson returns the public key document of an agent, to serve as
@@ -30,9 +56,9 @@ func GetDnsRecord(agentJSON string, domain string, ttl uint32) (string, error) {
 //
 // The agentJSON should be a serialized JACS agent document with the agent's PEM
 // key added as "jacsPublicKey", because the document alone holds no public key.
-// [Client.ExportRegistrationIdentity] returns both. Without the key, or without
-// the signature that names its hash and algorithm, verifiers would refuse the
-// result, so the function returns an error.
+// [Client.ExportAgentDocumentWithKey] returns such a document. Without the key,
+// or without the signature that names its hash and algorithm, verifiers would
+// refuse the result, so the function returns an error.
 //
 // Keys: publicKey, publicKeyHash, algorithm, agentId, agentVersion.
 func GetWellKnownJson(agentJSON string) (map[string]interface{}, error) {
@@ -56,9 +82,7 @@ func GetWellKnownJson(agentJSON string) (map[string]interface{}, error) {
 	}
 	for _, field := range []string{"publicKey", "publicKeyHash", "algorithm", "agentId", "agentVersion"} {
 		if document[field] == "" {
-			return nil, newErrorWithAction(ErrKeyNotFound,
-				"Add the PEM from Client.ExportRegistrationIdentity to its agent document as jacsPublicKey",
-				"cannot build the public key document: the agent document gives no %s", field)
+			return nil, missingFieldError(field)
 		}
 	}
 	return document, nil

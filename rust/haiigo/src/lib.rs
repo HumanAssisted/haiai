@@ -899,6 +899,22 @@ pub extern "C" fn hai_get_setup_instructions(
     result.unwrap_or_else(|_| panic_json())
 }
 
+/// The DNS record of an agent document as a zone-file line. Needs no client.
+#[no_mangle]
+pub extern "C" fn hai_dns_record_for_document(
+    agent_json: *const c_char,
+    domain: *const c_char,
+    ttl: u32,
+) -> *mut c_char {
+    let agent_json = unsafe { c_str_to_string(agent_json) };
+    let domain = unsafe { c_str_to_string(domain) };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let record = hai_binding_core::dns_record_for_document(&agent_json, &domain, ttl);
+        to_c_string(result_string_to_json(record))
+    }));
+    result.unwrap_or_else(|_| panic_json())
+}
+
 // =============================================================================
 // FFI Methods — Client State (Read)
 // =============================================================================

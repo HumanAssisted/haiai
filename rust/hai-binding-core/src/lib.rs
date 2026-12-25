@@ -2495,6 +2495,16 @@ pub(crate) fn parse_extract_opts(s: &str) -> HaiBindingResult<(bool, haiai::Extr
 // SSE streaming standalone functions (global handle access)
 // =============================================================================
 
+/// The DNS record of an agent document that holds the agent's PEM key as
+/// `jacsPublicKey`, as one zone-file line. Needs no client.
+pub fn dns_record_for_document(
+    agent_json: &str,
+    domain: &str,
+    ttl: u32,
+) -> HaiBindingResult<String> {
+    Ok(haiai::dns::record_for_document(agent_json, domain, ttl)?)
+}
+
 /// Poll next SSE event. Returns JSON string or None if connection closed.
 pub async fn sse_next_event(handle_id: u64) -> HaiBindingResult<Option<String>> {
     // Take the connection out of the map to release the lock during await

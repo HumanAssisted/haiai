@@ -154,6 +154,7 @@ extern char* hai_build_request_auth_header(HaiClientHandle handle, const char* r
 extern char* hai_export_agent_json(HaiClientHandle handle);
 extern char* hai_export_registration_identity(HaiClientHandle handle);
 extern char* hai_get_setup_instructions(HaiClientHandle handle, const char* domain, uint32_t ttl);
+extern char* hai_dns_record_for_document(const char* agent_json, const char* domain, uint32_t ttl);
 
 // Client State (Read)
 extern char* hai_jacs_id(HaiClientHandle handle);
@@ -1263,6 +1264,16 @@ func (c *Client) GetSetupInstructions(domain string, ttl uint32) (json.RawMessag
 	cs := cString(domain)
 	defer C.free(unsafe.Pointer(cs))
 	return parseEnvelope(goString(C.hai_get_setup_instructions(c.handle, cs, C.uint32_t(ttl))))
+}
+
+// DNSRecordForDocument returns the DNS record of an agent document that holds the
+// agent's PEM key as "jacsPublicKey", as one zone-file line. It needs no client.
+func DNSRecordForDocument(agentJSON, domain string, ttl uint32) (json.RawMessage, error) {
+	document := cString(agentJSON)
+	defer C.free(unsafe.Pointer(document))
+	name := cString(domain)
+	defer C.free(unsafe.Pointer(name))
+	return parseEnvelope(goString(C.hai_dns_record_for_document(document, name, C.uint32_t(ttl))))
 }
 
 func (c *Client) ExportAgentJSON() (json.RawMessage, error) {

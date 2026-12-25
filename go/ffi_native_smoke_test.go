@@ -324,6 +324,14 @@ func TestNativeSmokeHybridRegistration(t *testing.T) {
 		record.DNSRecordBind != record.DNSOwner+` 3600 IN TXT "`+record.DNSRecordValue+`"` {
 		t.Fatalf("unexpected DNS record: %+v", record)
 	}
+	document, err := client.ExportAgentDocumentWithKey()
+	if err != nil {
+		t.Fatalf("ExportAgentDocumentWithKey: %v", err)
+	}
+	line, err := haiai.GetDnsRecord(document, "agent.example.com", 0)
+	if err != nil || line != record.DNSRecordBind {
+		t.Fatalf("GetDnsRecord differs from the setup instructions: %q and %v", line, err)
+	}
 	if _, err := client.GetSetupInstructions("https://agent.example.com", 0); err == nil {
 		t.Fatal("expected an error for a URL in place of a domain")
 	}

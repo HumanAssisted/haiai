@@ -402,6 +402,30 @@ func (c *Client) registrationIdentity() (string, string, error) {
 	return pair.AgentJSON, pair.PublicKey, nil
 }
 
+// ExportAgentDocumentWithKey returns the signed document of the loaded agent with
+// its PEM key added as "jacsPublicKey", the form that [GetDnsRecord] and
+// [GetWellKnownJson] need. The key is not part of the signed content.
+func (c *Client) ExportAgentDocumentWithKey() (string, error) {
+	agentJSON, pem, err := c.ExportRegistrationIdentity()
+	if err != nil {
+		return "", err
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(agentJSON), &document); err != nil {
+		return "", wrapError(ErrInvalidResponse, err, "failed to decode the agent document")
+	}
+	key, err := json.Marshal(pem)
+	if err != nil {
+		return "", wrapError(ErrInvalidResponse, err, "failed to encode the public key")
+	}
+	document["jacsPublicKey"] = key
+	complete, err := json.Marshal(document)
+	if err != nil {
+		return "", wrapError(ErrInvalidResponse, err, "failed to encode the agent document")
+	}
+	return string(complete), nil
+}
+
 // PublicKeyPEM returns the loaded JACS identity's public key in registration format.
 func (c *Client) PublicKeyPEM() (string, error) {
 	_, pem, err := c.ExportRegistrationIdentity()

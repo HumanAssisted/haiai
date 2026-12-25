@@ -12,11 +12,17 @@ use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
 use hickory_resolver::TokioResolver;
-use jacs::dns::bootstrap::{record_owner, validate_agent_domain};
+use jacs::crypt::hash::hash_public_key;
+use jacs::dns::bootstrap::{
+    build_dns_record, emit_plain_bind, parse_agent_txt, pubkey_digest_b64, record_owner,
+    validate_agent_domain, DigestEncoding,
+};
+use serde_json::Value;
 use url::{Host, Url};
 
 use crate::client::{same_origin_redirect_policy, DEFAULT_DNS_RESOLVER, DEFAULT_TIMEOUT_SECS};
 use crate::error::{HaiError, Result};
+use crate::key_format::extract_public_key_bytes;
 
 /// Environment variable with the resolver for every DNS check: `system`, or the
 /// `https://` URL of a DNS-over-HTTPS server. Blank counts as unset.
@@ -141,6 +147,47 @@ pub(crate) struct TxtAnswer {
     /// Whether the resolver validated the answer with DNSSEC. `None` if it does
     /// not say so in a way that can be trusted.
     pub(crate) dnssec: Option<bool>,
+}
+
+/// The DNS record of an agent for a domain as one zone-file line, from the
+/// agent's document.
+///
+/// The record holds a digest of the raw public key, and an agent document has no
+/// key. So the PEM key must be added to it as `jacsPublicKey`. It must be the key
+/// that the signature of the document names, if there is a signature.
+pub fn record_for_document(agent_json: &str, domain: &str, ttl: u32) -> Result<String> {
+    let refuse = |message: &str| HaiError::Validation {
+        field: "agent document".into(),
+        message: message.into(),
+    };
+    let document: Value = serde_json::from_str(agent_json)?;
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let agent_id = match text(&document["jacsId"]) {
+        id if id.is_empty() => text(&document["agentId"]),
+        id => id,
+    };
+    let key = text(&document["jacsPublicKey"]);
+    if key.is_empty() {
+        return Err(refuse(
+            "the PEM key of the agent is missing (jacsPublicKey)",
+        ));
+    }
+    let key = extract_public_key_bytes(&key)?;
+    let signed_with = text(&document["jacsSignature"]["publicKeyHash"]);
+    if !signed_with.is_empty() && signed_with != hash_public_key(&key) {
+        return Err(refuse(
+            "jacsPublicKey is not the key that signed the document",
+        ));
+    }
+
+    let domain = domain_name(domain)?;
+    let digest = pubkey_digest_b64(&key);
+    let record = build_dns_record(&domain, ttl, &agent_id, &digest, DigestEncoding::Base64);
+    let readable = parse_agent_txt(&record.txt).is_ok_and(|read| read.jacs_agent_id == agent_id);
+    if !readable || agent_id.contains(['"', '\\']) {
+        return Err(refuse("jacsId is missing or is not an agent ID"));
+    }
+    Ok(emit_plain_bind(&record))
 }
 
 /// The bare name that DNS records and URLs use. JACS checks it.
@@ -375,6 +422,42 @@ mod tests {
         match before {
             Some(value) => std::env::set_var(DNS_RESOLVER_ENV, value),
             None => std::env::remove_var(DNS_RESOLVER_ENV),
+        }
+    }
+
+    #[test]
+    fn document_with_its_key_gives_the_shared_record() {
+        let vectors = include_str!("../../../fixtures/dns_record_vectors.json");
+        let vectors: Value = serde_json::from_str(vectors).unwrap();
+        let domain = vectors["domain"].as_str().unwrap();
+        let line = |document: &Value| record_for_document(&document.to_string(), domain, 3600);
+        for list in ["valid", "valid_spki"] {
+            for agent in vectors[list].as_array().unwrap() {
+                let document = serde_json::json!({
+                    "jacsId": agent["agent_id"],
+                    "jacsPublicKey": agent["public_key_pem"],
+                    "jacsSignature": {"publicKeyHash": agent["signature_public_key_hash"]},
+                });
+                let expected = agent["zone_line"].as_str().unwrap();
+                assert_eq!(line(&document).unwrap(), expected);
+
+                let mut other = document.clone();
+                other["jacsId"] = Value::Null;
+                other["agentId"] = agent["agent_id"].clone();
+                assert_eq!(line(&other).unwrap(), expected);
+                for (field, value) in [
+                    ("jacsPublicKey", Value::Null),
+                    ("jacsPublicKey", "no key".into()),
+                    ("jacsSignature", serde_json::json!({"publicKeyHash": "00"})),
+                    ("jacsId", Value::Null),
+                    ("jacsId", "a; v=jacs".into()),
+                    ("jacsId", "a\" \"b".into()),
+                ] {
+                    let mut wrong = document.clone();
+                    wrong[field] = value.clone();
+                    assert!(line(&wrong).is_err(), "{field}: {value}");
+                }
+            }
         }
     }
 
