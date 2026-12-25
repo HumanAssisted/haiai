@@ -212,6 +212,24 @@ serves the key document of one agent, so give a second agent its own subdomain.
 
 None of them shows who the owner is as a person, or that the agent can be trusted.
 
+### Who answers the DNS lookups
+
+| Check | Default |
+|-------|---------|
+| `haiai publish --check`, `verify_agent` in Python, `haiai::email::verify_agent_dns_record` in Rust | The DNS resolver of this machine. It also knows the private names of your network, and no third party learns what you look up |
+| `haiai::email::verify_email` in Rust | Google over HTTPS, `https://dns.google/resolve` |
+
+One setting changes all of them: set `HAI_DNS_RESOLVER` to `system`, or to the
+`https://` URL of a server that answers DNS queries in JSON, such as
+`https://dns.google/resolve` or `https://cloudflare-dns.com/dns-query`. For one
+call, use `--dns-resolver` with `haiai publish --check`, `dns_resolver=` with
+`verify_agent`, or the resolver argument in Rust. If a lookup fails, the check
+fails. No other resolver is asked instead.
+
+`haiai publish --check` reports whether DNSSEC protects the record only if a server
+over HTTPS did the lookup. It also shows what the rest of the world sees if your
+network has its own DNS.
+
 ## Capability boundaries
 
 - **Local identity and provenance:** JACS keys, signing, verification, and local

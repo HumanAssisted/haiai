@@ -219,6 +219,7 @@ the server logs `event=mcp_local_signing_denied` and falls back to `verify-only`
 | `JACS_KEY_DIRECTORY` | Override key directory |
 | `JACS_CONFIG_FILE` | Override config file path |
 | `HAI_URL` | HAI.AI API base URL (default: `https://hai.ai`) |
+| `HAI_DNS_RESOLVER` | Who answers the DNS lookup of `publish --check`: `system` (default), or the `https://` URL of a DNS-over-HTTPS server. `--dns-resolver` overrules it |
 | `HAI_REQUEST_AUTH_AUDIENCE` | API ingress audience for ordinary requests and remote records (default when absent: `hai.ai`) |
 | `RUST_LOG` | Logging level (default: `info,rmcp=warn`) |
 

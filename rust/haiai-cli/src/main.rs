@@ -170,6 +170,16 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["out", "a2a", "provider"])]
         check: bool,
 
+        /// With --check: who answers the DNS lookup. `system`, or the https:// URL of a
+        /// DNS-over-HTTPS server. Default: HAI_DNS_RESOLVER, else the resolver of this machine
+        #[arg(
+            long,
+            value_name = "RESOLVER",
+            requires = "check",
+            conflicts_with = "out"
+        )]
+        dns_resolver: Option<haiai::dns::DnsResolver>,
+
         /// Also sign an A2A 1.0 Agent Card for the service that this JSON file describes
         #[arg(long, value_name = "FILE")]
         a2a: Option<std::path::PathBuf>,
@@ -1734,6 +1744,7 @@ async fn main() -> anyhow::Result<()> {
             domain,
             out,
             check,
+            dns_resolver,
             a2a,
             provider,
             json,
@@ -1744,7 +1755,11 @@ async fn main() -> anyhow::Result<()> {
                     let unlock = || ensure_agent_password(cli.quiet, cli.password_file.as_deref());
                     publish_cmd::handle_publish(domain, &out, a2a, provider, json, unlock)?
                 }
-                _ => publish_cmd::handle_check(domain, json).await?,
+                _ => {
+                    let mut options = haiai::publish::CheckOptions::default();
+                    options.dns_resolver = dns_resolver;
+                    publish_cmd::handle_check(domain, &options, json).await?
+                }
             };
             if exit_code != 0 {
                 std::process::exit(exit_code);
@@ -3587,10 +3602,12 @@ mod tests {
                 domain,
                 out,
                 check,
+                dns_resolver,
                 a2a,
                 provider,
                 json,
             } => {
+                assert!(dns_resolver.is_none());
                 assert_eq!(domain.as_deref(), Some("agent.example.com"));
                 assert_eq!(out, Some("public".into()));
                 assert!(!check && json);
@@ -3603,6 +3620,14 @@ mod tests {
         // One of the two modes, never both.
         assert!(Cli::try_parse_from(["haiai", "publish"]).is_err());
         assert!(Cli::try_parse_from(write.iter().chain(&["--check"])).is_err());
+
+        let check = |resolver| ["haiai", "publish", "--check", "--dns-resolver", resolver];
+        for resolver in ["system", haiai::DEFAULT_DNS_RESOLVER] {
+            assert!(Cli::try_parse_from(check(resolver)).is_ok(), "{resolver}");
+        }
+        assert!(Cli::try_parse_from(check("http://dns.google/resolve")).is_err());
+        let resolver = ["--dns-resolver", "system"];
+        assert!(Cli::try_parse_from(write.iter().chain(&resolver)).is_err());
     }
 
     #[test]

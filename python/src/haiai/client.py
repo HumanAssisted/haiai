@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Optional, Union
 
@@ -2865,7 +2866,7 @@ def register_new_agent(
         if domain and data.get("dns_record_value"):
             print("\n--- DNS Setup Instructions ---")
             print(f"Add this TXT record to your domain '{domain}':")
-            print(f"  Name:  {data['dns_owner']}")
+            print(f"  Name:  {data.get('dns_owner', '')}")
             print("  Type:  TXT")
             print(f"  Value: {data['dns_record_value']}")
             print("DNS verification enables the pro tier.\n")
@@ -2897,19 +2898,27 @@ def _compute_public_key_hash(pem: str) -> str:
     return _hash_public_key_base64(pem_b64)
 
 
-def _verify_dns(domain: str, agent_id: str, public_key_pem: str) -> tuple[bool, str]:
+@lru_cache(maxsize=8)
+def _dns_adapter(dns_resolver: Optional[str]) -> FFIAdapter:
+    """The native DNS check. The records are public, so it needs no own agent."""
+    return FFIAdapter(json.dumps({"dns_resolver": dns_resolver}))
+
+
+def _verify_dns(
+    domain: str,
+    agent_id: str,
+    public_key_pem: str,
+    dns_resolver: Optional[str] = None,
+) -> tuple[bool, str]:
     """Verify the DNS TXT record for Level 2 domain verification.
 
     The Rust SDK looks the record up and reads it, so Python accepts the same
     records as the other languages.
     """
     try:
-        try:
-            ffi = _get_client()._get_ffi()
-        except Exception:
-            # The lookup is public, so it also works without an own agent.
-            ffi = FFIAdapter("{}")
-        check = ffi.verify_agent_dns_record(domain, agent_id, public_key_pem)
+        check = _dns_adapter(dns_resolver).verify_agent_dns_record(
+            domain, agent_id, public_key_pem
+        )
     except Exception as exc:
         return False, f"DNS verification failed: {exc}"
     return check["verified"], f"_v1.agent.jacs.{domain}: {check['message']}"
@@ -2925,6 +2934,7 @@ def verify_agent(
     min_level: int = 1,
     require_domain: Optional[str] = None,
     hai_url: str = DEFAULT_BASE_URL,
+    dns_resolver: Optional[str] = None,
 ) -> AgentVerificationResult:
     """Verify another agent's trust level.
 
@@ -2938,6 +2948,9 @@ def verify_agent(
         min_level: Minimum required verification level (1, 2, or 3).
         require_domain: If specified, require agent to be verified for this domain.
         hai_url: HAI server URL.
+        dns_resolver: Who answers the DNS lookup of level 2: ``"system"``, or the
+            ``https://`` URL of a DNS-over-HTTPS server. Default: the environment
+            variable ``HAI_DNS_RESOLVER``, or else the resolver of this machine.
 
     Returns:
         AgentVerificationResult with verification status at all levels.
@@ -2996,7 +3009,7 @@ def verify_agent(
     # Level 2: DNS verification
     domain = doc.get("jacsDomain", "") or require_domain or ""
     if jacs_valid and domain and pub_key_pem:
-        dns_valid, dns_msg = _verify_dns(domain, agent_id, pub_key_pem)
+        dns_valid, dns_msg = _verify_dns(domain, agent_id, pub_key_pem, dns_resolver)
         if not dns_valid:
             errors.append(dns_msg)
 

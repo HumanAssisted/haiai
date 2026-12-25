@@ -51,7 +51,9 @@ See [ADR 0001](adr/0001-crypto-delegation-to-jacs.md).
 The DNS record of an agent has one contract, `fixtures/dns_record_vectors.json`,
 which JACS tests too. All SDKs take the record from JACS and check it with the
 JACS reader in Rust. The older haiai form (`v=hai.ai`) is still accepted, never
-written.
+written. `HAI_DNS_RESOLVER`, or `dns_resolver` in the FFI initialization JSON,
+chooses the resolver in every language. Each check has the default that its first
+release had, and none of them falls back to another resolver.
 
 This ownership rule does not establish discovery parity. Rust/Go A2A bundle
 builders still construct legacy material. Those paths must not be described as

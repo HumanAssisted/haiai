@@ -342,7 +342,7 @@
       },
       "returns": "string (JSON: verified, message)",
       "auth_required": false,
-      "notes": "Looks up the TXT record at _v1.agent.jacs.<domain> over HTTPS. JACS reads it. Older haiai records count too."
+      "notes": "Looks up the TXT record at _v1.agent.jacs.<domain>: with the resolver of the machine, or with the one that dns_resolver in the client config or HAI_DNS_RESOLVER names (system, or the https:// URL of a DNS-over-HTTPS server). JACS reads the record. Older haiai records count too."
     },
     {
       "name": "get_setup_instructions",

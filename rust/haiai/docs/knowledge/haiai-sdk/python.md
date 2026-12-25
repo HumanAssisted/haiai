@@ -149,6 +149,7 @@ Working example: `examples/a2a_quickstart.py`.
 |----------|-------------|
 | `JACS_PRIVATE_KEY_PASSWORD` | Password for the agent's private key |
 | `HAI_URL` | HAI.AI API base URL (default: `https://hai.ai`) |
+| `HAI_DNS_RESOLVER` | Who answers the DNS lookup of `verify_agent`: `system` (default), or the `https://` URL of a DNS-over-HTTPS server. `verify_agent(..., dns_resolver=...)` overrules it |
 
 ## Links
 

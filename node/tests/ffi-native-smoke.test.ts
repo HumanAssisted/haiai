@@ -400,7 +400,8 @@ describeWhenAvailable('haiinpm native FFI smoke test', () => {
   }, 30_000);
 
   it('verifyAgentDnsRecord refuses a broken key in Rust, before any DNS lookup', async () => {
-    const native = new FFIClientAdapter('{}');
+    // Nothing answers at this resolver, so an earlier lookup would fail.
+    const native = new FFIClientAdapter('{"dns_resolver":"http://127.0.0.1:9/resolve"}');
     await expect(
       native.verifyAgentDnsRecord('agent.example.com', 'agent-1', 'not a public key'),
     ).rejects.toThrow('PUBLIC KEY');

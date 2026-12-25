@@ -45,9 +45,10 @@ import os
 import re
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -599,29 +600,85 @@ def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
         thread.join(timeout=5)
 
 
+# Nothing answers here, so a lookup before the check of the key would fail.
+_CLOSED_RESOLVER = "http://127.0.0.1:9/resolve"
+
+
 @pytest.mark.parametrize("entrypoint", ["sync", "async"])
 def test_dns_record_check_is_native(entrypoint):
     """Rust refuses a broken key before any DNS lookup."""
     from haiai._ffi_adapter import AsyncFFIAdapter, FFIAdapter
     from haiai.errors import HaiError
 
+    config = json.dumps({"dns_resolver": _CLOSED_RESOLVER})
     record = ("agent.example.com", "agent-1", "not a public key")
     with pytest.raises(HaiError, match="PUBLIC KEY"):
         if entrypoint == "async":
-            asyncio.run(AsyncFFIAdapter("{}").verify_agent_dns_record(*record))
+            asyncio.run(AsyncFFIAdapter(config).verify_agent_dns_record(*record))
         else:
-            FFIAdapter("{}").verify_agent_dns_record(*record)
+            FFIAdapter(config).verify_agent_dns_record(*record)
 
 
-def test_dns_record_check_needs_no_own_agent(tmp_path, monkeypatch):
-    """Without a local agent the check still gets as far as the key."""
+@pytest.fixture
+def dns_over_http():
+    """A DNS server that answers in JSON, with the record of a vector agent."""
+    fixtures = Path(__file__).resolve().parents[2] / "fixtures"
+    vectors = json.loads((fixtures / "dns_record_vectors.json").read_text())
+    names: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            name = parse_qs(urlsplit(self.path).query)["name"][0]
+            names.append(name)
+            record = {"type": 16, "data": vectors["valid"][0]["txt_value"]}
+            body = json.dumps({"Status": 0, "Answer": [record]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}/resolve"
+    yield url, names, vectors
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("setting", ["argument", "environment"])
+def test_dns_record_check_asks_the_chosen_resolver(
+    setting, dns_over_http, tmp_path, monkeypatch
+):
+    """Also without a local agent, and for a key that OpenSSL wrote."""
     from haiai.client import _verify_dns
 
+    url, names, vectors = dns_over_http
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("JACS_CONFIG_PATH", raising=False)
-    monkeypatch.setattr("haiai.client._client", None)
-    _, message = _verify_dns("agent.example.com", "agent-1", "not a public key")
-    assert "PUBLIC KEY" in message, message
+    # An argument overrules the environment.
+    argument = url if setting == "argument" else None
+    monkeypatch.setenv("HAI_DNS_RESOLVER", _CLOSED_RESOLVER if argument else url)
+
+    domain = vectors["domain"]
+    for agent in (vectors["valid"][0], vectors["valid_spki"][0]):
+        key = agent["public_key_pem"]
+        verified, message = _verify_dns(domain, agent["agent_id"], key, argument)
+        assert verified, message
+    other = vectors["valid"][1]
+    verified, message = _verify_dns(
+        domain, other["agent_id"], other["public_key_pem"], argument
+    )
+    assert not verified and "no DNS record for this agent" in message
+    assert names == [vectors["record_name"] + "."] * 3
+
+    # A typing mistake must not send the lookup somewhere else.
+    verified, message = _verify_dns(domain, other["agent_id"], key, "sytem")
+    assert not verified and "HAI_DNS_RESOLVER" in message, message
 
 
 def _unverified_request_auth_claims(header: str) -> dict[str, Any]:

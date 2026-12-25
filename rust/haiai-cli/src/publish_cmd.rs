@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::ValueEnum;
-use haiai::publish::{CheckReport, PartStatus, PublicIdentity, Publication};
+use haiai::publish::{CheckOptions, CheckReport, PartStatus, PublicIdentity, Publication};
 use haiai::LocalJacsProvider;
 use serde_json::json;
 
@@ -123,11 +123,15 @@ fn print_publication(publication: &Publication, command: Option<(DnsProvider, &S
 }
 
 /// Check what the domain serves. Returns the exit code: 0 only if all is ok.
-pub async fn handle_check(domain: Option<&str>, json_out: bool) -> anyhow::Result<i32> {
+pub async fn handle_check(
+    domain: Option<&str>,
+    options: &CheckOptions,
+    json_out: bool,
+) -> anyhow::Result<i32> {
     let identity = PublicIdentity::load(None, domain)?;
     let report = match test_server_port()? {
         Some(port) => identity.check_with_local_server(port).await?,
-        None => identity.check().await?,
+        None => identity.check(options).await?,
     };
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -171,7 +175,10 @@ fn print_report(report: &CheckReport) {
             "\nThe DNS answer is not protected by DNSSEC. That is no failure, but some verifiers \
              ask for it."
         ),
-        None => {}
+        None => println!(
+            "\nDNSSEC was not checked. A DNS-over-HTTPS server can do it: --dns-resolver {}",
+            haiai::DEFAULT_DNS_RESOLVER
+        ),
     }
     println!(
         "\n{}",

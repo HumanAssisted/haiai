@@ -102,7 +102,7 @@ fn serve(site: PathBuf, records: Arc<Mutex<Vec<String>>>) -> u16 {
                 let records = records.lock().unwrap();
                 let records: Vec<_> = records
                     .iter()
-                    .map(|record| json!({"data": record}))
+                    .map(|record| json!({"type": 16, "data": record}))
                     .collect();
                 Some(json!({"Status": 0, "AD": false, "Answer": records}).to_string())
             } else {

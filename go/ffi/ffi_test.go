@@ -47,9 +47,10 @@ func TestClientMethodAfterClose(t *testing.T) {
 }
 
 // TestVerifyAgentDnsRecordIsNative verifies the call through libhaiigo. Rust
-// refuses a broken key before any DNS lookup.
+// refuses a broken key before any DNS lookup, which would fail here because
+// nothing answers at this resolver.
 func TestVerifyAgentDnsRecordIsNative(t *testing.T) {
-	client, err := NewClient(`{"base_url":"https://hai.ai","jacs_id":"test-dns:1"}`)
+	client, err := NewClient(`{"jacs_id":"test-dns:1","dns_resolver":"http://127.0.0.1:9/resolve"}`)
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}

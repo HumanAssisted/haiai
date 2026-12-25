@@ -312,6 +312,9 @@ pub struct HaiClientWrapper {
     base_url: String,
     /// Validated service audience retained when reconstructing remote providers.
     request_auth_audience: String,
+    /// Who answers DNS checks. When absent, `HAI_DNS_RESOLVER` and then the
+    /// default of each check decide.
+    dns_resolver: Option<haiai::dns::DnsResolver>,
 }
 
 impl fmt::Debug for HaiClientWrapper {
@@ -340,6 +343,7 @@ impl HaiClientWrapper {
             jacs_storage_backend: None,
             base_url,
             request_auth_audience,
+            dns_resolver: None,
         })
     }
 
@@ -354,6 +358,9 @@ impl HaiClientWrapper {
     ///   "max_retries": 3
     /// }
     /// ```
+    ///
+    /// `dns_resolver`, also optional, is `system` or the `https://` URL of a
+    /// DNS-over-HTTPS server, and overrules `HAI_DNS_RESOLVER`.
     ///
     /// Requires a `JacsProvider` to be supplied separately since providers
     /// cannot be deserialized from JSON (they hold cryptographic state).
@@ -392,6 +399,12 @@ impl HaiClientWrapper {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        let dns_resolver = match config.get("dns_resolver") {
+            None | Some(Value::Null) => None,
+            // Anything that is not text is refused like a wrong text.
+            Some(value) => Some(value.as_str().unwrap_or_default().parse()?),
+        };
 
         let options = HaiClientOptions {
             base_url,
@@ -442,6 +455,7 @@ impl HaiClientWrapper {
             wrapper.inner = Arc::new(RwLock::new(client));
         }
         wrapper.jacs_storage_backend = jacs_storage_backend;
+        wrapper.dns_resolver = dns_resolver;
         Ok(wrapper)
     }
 
@@ -502,10 +516,16 @@ impl HaiClientWrapper {
             // Fallback to StaticJacsProvider (test-only, produces fake signatures).
             // This provider generates deterministic signatures that will be rejected
             // by the HAI API on every authenticated endpoint.
-            eprintln!(
-                "WARNING: hai-binding-core: No jacs_config_path provided. \
-                 Using test-only StaticJacsProvider. Authenticated API calls will fail."
-            );
+            // A client that only checks DNS records signs nothing.
+            let only_dns = |config: &serde_json::Map<String, Value>| {
+                config.len() == 1 && config.contains_key("dns_resolver")
+            };
+            if !config.as_object().is_some_and(only_dns) {
+                eprintln!(
+                    "WARNING: hai-binding-core: No jacs_config_path provided. \
+                     Using test-only StaticJacsProvider. Authenticated API calls will fail."
+                );
+            }
             Box::new(StaticJacsProvider::new(jacs_id))
         };
 
@@ -1533,7 +1553,10 @@ impl HaiClientWrapper {
         agent_id: &str,
         public_key_pem: &str,
     ) -> HaiBindingResult<String> {
-        let check = haiai::email::verify_agent_dns_record(domain, agent_id, public_key_pem).await?;
+        let resolver = self.dns_resolver.as_ref();
+        let check =
+            haiai::email::verify_agent_dns_record(domain, agent_id, public_key_pem, resolver)
+                .await?;
         Ok(dns_check_json(&check))
     }
 
@@ -2804,15 +2827,47 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn dns_check_refuses_a_broken_key_before_any_lookup() {
-        use haiai::jacs::StaticJacsProvider;
+    /// A client whose DNS lookups go to a closed port of this machine.
+    fn wrapper_with_dns(dns_resolver: Value) -> HaiBindingResult<HaiClientWrapper> {
+        let provider = haiai::jacs::StaticJacsProvider::new("test-id");
+        let config = serde_json::json!({"dns_resolver": dns_resolver}).to_string();
+        HaiClientWrapper::from_config_json(&config, Box::new(provider))
+    }
 
-        let provider = StaticJacsProvider::new("test-id");
-        let wrapper =
-            HaiClientWrapper::new(Box::new(provider), HaiClientOptions::default()).unwrap();
-        let check = wrapper.verify_agent_dns_record("agent.example.com", "agent-1", "no key");
-        assert!(check.await.is_err());
+    #[tokio::test]
+    async fn dns_check_uses_the_resolver_of_the_client() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json"))
+                .unwrap();
+        let pem = vectors["valid"][0]["public_key_pem"].as_str().unwrap();
+        let wrapper = wrapper_with_dns(serde_json::json!("http://127.0.0.1:9/resolve")).unwrap();
+        let check = |key| wrapper.verify_agent_dns_record("agent.example.com", "agent-1", key);
+        let error = check(pem).await.unwrap_err();
+        assert!(error.message.contains("DNS lookup failed"), "{error}");
+        // A broken key is refused before any lookup.
+        let error = check("no key").await.unwrap_err();
+        assert!(error.message.contains("PUBLIC KEY"), "{error}");
+    }
+
+    #[test]
+    fn dns_resolver_of_a_client_must_be_usable() {
+        for resolver in [
+            serde_json::json!("sytem"),
+            serde_json::json!(""),
+            serde_json::json!(1),
+            serde_json::json!("http://dns.google"),
+        ] {
+            let error = wrapper_with_dns(resolver).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(error.message.contains("HAI_DNS_RESOLVER"), "{error}");
+        }
+        for resolver in [
+            serde_json::json!("system"),
+            serde_json::json!("https://dns.example.com"),
+            Value::Null,
+        ] {
+            wrapper_with_dns(resolver).unwrap();
+        }
     }
 
     #[tokio::test]

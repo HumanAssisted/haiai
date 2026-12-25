@@ -47,7 +47,9 @@ pub fn normalize_public_key_pem(raw: &[u8]) -> String {
 /// arbitrary key material is not evidence of an Ed25519 SPKI.
 #[cfg(feature = "jacs-crate")]
 pub(crate) fn extract_public_key_bytes(pem: &str) -> crate::error::Result<Vec<u8>> {
+    // JACS ignores a byte order mark before the text too.
     let body = pem
+        .trim_start_matches('\u{feff}')
         .trim()
         .strip_prefix("-----BEGIN PUBLIC KEY-----")
         .and_then(|s| s.strip_suffix("-----END PUBLIC KEY-----"))

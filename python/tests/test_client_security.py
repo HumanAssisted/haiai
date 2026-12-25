@@ -11,13 +11,14 @@ import stat
 import sys
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Optional
 from unittest.mock import MagicMock
 
 import pytest
 
 from haiai import HYBRID_ALGORITHM
 from haiai.client import register_new_agent
+from haiai.errors import HaiError
 
 
 # ---------------------------------------------------------------------------
@@ -378,24 +379,50 @@ def test_public_key_hash_delegates_to_jacs_base64_api(
     assert calls == ["UEVNDQo="]
 
 
-@pytest.mark.parametrize("verified", [True, False])
-def test_verify_agent_reads_dns_through_rust(
-    verified: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from haiai.client import HaiClient, verify_agent
+@pytest.fixture
+def dns_adapters(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
+    """Stand-ins for the native DNS check, one for each that Python creates."""
+    from haiai.client import _dns_adapter
 
-    calls: list[tuple[str, str, str]] = []
+    created: list[Any] = []
 
     class MockAdapter:
+        verified = True
+
+        def __init__(self, config_json: str) -> None:
+            self.config = json.loads(config_json)
+            self.calls: list[tuple[str, str, str]] = []
+            created.append(self)
+
         def verify_agent_dns_record(
             self, domain: str, agent_id: str, public_key_pem: str
         ) -> dict[str, Any]:
-            calls.append((domain, agent_id, public_key_pem))
-            return {"verified": verified, "message": "what Rust says"}
+            self.calls.append((domain, agent_id, public_key_pem))
+            return {"verified": self.verified, "message": "what Rust says"}
 
-    client = HaiClient()
-    client._ffi = MockAdapter()  # type: ignore[assignment]
-    monkeypatch.setattr("haiai.client._client", client)
+    monkeypatch.setattr("haiai.client.FFIAdapter", MockAdapter)
+    _dns_adapter.cache_clear()
+    yield created
+    _dns_adapter.cache_clear()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("dns_resolver", [None, "https://dns.example.com"])
+def test_verify_agent_reads_dns_through_rust(
+    verified: bool,
+    dns_resolver: Optional[str],
+    dns_adapters: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from haiai import client
+    from haiai.client import HaiClient, verify_agent
+
+    # The record is public, so the check needs no agent of the verifier.
+    def no_agent(_self: HaiClient) -> None:
+        raise HaiError("ConfigFailed: Config file not found")
+
+    monkeypatch.setattr(HaiClient, "_get_ffi", no_agent)
+    monkeypatch.setattr(client.FFIAdapter, "verified", verified)
     monkeypatch.setattr("haiai.client.canonicalize_json", json.dumps)
     monkeypatch.setattr("haiai.signing.verify_string", lambda *_args: True)
     document = {
@@ -405,39 +432,19 @@ def test_verify_agent_reads_dns_through_rust(
         "jacsSignature": {"signature": "c2lnbmF0dXJl"},
     }
 
-    result = verify_agent(document, min_level=2)
+    for _ in range(2):
+        result = verify_agent(document, min_level=2, dns_resolver=dns_resolver)
 
-    assert calls == [("agent.example.com", "agent-1", "PEM")]
-    assert result.dns_valid is verified
-    assert result.valid is verified
-    assert result.level_name == ("domain" if verified else "basic")
-    message = "_v1.agent.jacs.agent.example.com: what Rust says"
-    assert (message in result.errors) is not verified
+        assert result.dns_valid is verified
+        assert result.valid is verified
+        assert result.level_name == ("domain" if verified else "basic")
+        message = "_v1.agent.jacs.agent.example.com: what Rust says"
+        assert (message in result.errors) is not verified
 
-
-def test_verify_agent_reads_dns_without_an_own_agent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The record is public, so a verifier needs no agent for the lookup."""
-    from haiai.client import HaiClient, _verify_dns
-    from haiai.errors import HaiError
-
-    class MockAdapter:
-        def __init__(self, config_json: str) -> None:
-            assert json.loads(config_json) == {}
-
-        def verify_agent_dns_record(self, *_args: str) -> dict[str, Any]:
-            return {"verified": True, "message": "what Rust says"}
-
-    def no_agent(_self: HaiClient) -> None:
-        raise HaiError("ConfigFailed: Config file not found")
-
-    monkeypatch.setattr(HaiClient, "_get_ffi", no_agent)
-    monkeypatch.setattr("haiai.client.FFIAdapter", MockAdapter)
-
-    verified, message = _verify_dns("agent.example.com", "agent-1", "PEM")
-
-    assert verified, message
+    # Rust gets the resolver, and one native object serves every call.
+    (adapter,) = dns_adapters
+    assert adapter.config == {"dns_resolver": dns_resolver}
+    assert adapter.calls == [("agent.example.com", "agent-1", "PEM")] * 2
 
 
 def _registration_output(

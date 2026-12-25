@@ -18,18 +18,15 @@ use serde_json::{json, Value};
 
 use jacs::a2a::v1::verify_root_card;
 use jacs::agent::Agent;
-use jacs::dns::bootstrap::{
-    record_matches_public_key, select_agent_txt_records, validate_agent_domain,
-};
+use jacs::dns::bootstrap::{record_matches_public_key, select_agent_txt_records};
 use jacs::public_agent::PublicAgentProjection;
 use jacs::simple::{advanced::get_setup_instructions, SetupInstructions, SimpleAgent};
 use jacs::w3c::{generate_w3c_well_known_documents, W3cDidOptions};
 
 use crate::a2a::A2A_JACS_EXTENSION_URI;
-use crate::client::{same_origin_redirect_policy, DEFAULT_DNS_RESOLVER};
-use crate::email::{
-    check_agent_records, fetch_dns_txt_records, txt_field, DnsRecordCheck, TxtAnswer,
-};
+use crate::client::same_origin_redirect_policy;
+use crate::dns::{cause_of, domain_name, DnsResolver, TxtAnswer};
+use crate::email::{check_agent_records, txt_field, DnsRecordCheck};
 use crate::error::{HaiError, Result};
 use crate::jacs_local::load_public_agent;
 use crate::key_format::{canonical_public_key, extract_public_key_bytes, normalize_public_key_pem};
@@ -128,7 +125,8 @@ pub struct CheckReport {
     /// True only if every required part is ok and no optional part failed.
     pub ok: bool,
     /// Whether the resolver validated the DNS answer with DNSSEC. `None` if the
-    /// lookup failed.
+    /// lookup failed, or if the resolver of this machine did it: its word for
+    /// this proves nothing. A DNS-over-HTTPS server tells.
     pub dnssec: Option<bool>,
     pub checks: Vec<PartCheck>,
 }
@@ -179,9 +177,19 @@ impl Problem {
     }
 }
 
+/// Settings of [`PublicIdentity::check`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct CheckOptions {
+    /// Who answers the DNS lookup. Without one it is the resolver that
+    /// [`DNS_RESOLVER_ENV`](crate::dns::DNS_RESOLVER_ENV) names, or else the one
+    /// of this machine.
+    pub dns_resolver: Option<DnsResolver>,
+}
+
 /// Where the check sends its requests.
 struct Servers {
-    dns_resolver: String,
+    dns_resolver: DnsResolver,
     /// Scheme and host of the web server. The report names the domain.
     web_origin: String,
     https_only: bool,
@@ -208,7 +216,7 @@ impl PublicIdentity {
                 message: "the agent has no domain, so one must be given".into(),
             });
         };
-        let domain = normalize_domain(domain)?;
+        let domain = domain_name(domain)?;
         if configured_domain.as_ref() != Some(&domain) {
             // JACS writes the domain of the agent into its description.
             (agent, _) = load_public_agent(config_path, Some(&domain))?;
@@ -328,15 +336,19 @@ impl PublicIdentity {
     /// document, the web identity and, if there is one, the Agent Card with the
     /// two JACS documents beside it.
     ///
-    /// The requests go to [`DEFAULT_DNS_RESOLVER`] and to `https://{domain}`
-    /// only. They carry no credentials, follow no redirect to another host, and
+    /// The requests go to the DNS resolver and to `https://{domain}` only. They
+    /// carry no credentials, follow no redirect to another host, and
     /// end after 10 seconds. The answers are compared and never stored.
     ///
     /// Everything that is wrong or missing at the domain is in the report, not
     /// in an `Err`.
-    pub async fn check(&self) -> Result<CheckReport> {
+    pub async fn check(&self, options: &CheckOptions) -> Result<CheckReport> {
+        let dns_resolver = match &options.dns_resolver {
+            Some(resolver) => resolver.clone(),
+            None => DnsResolver::from_env()?.unwrap_or(DnsResolver::system()),
+        };
         self.check_at(&Servers {
-            dns_resolver: DEFAULT_DNS_RESOLVER.into(),
+            dns_resolver,
             web_origin: format!("https://{}", self.domain),
             https_only: true,
             timeout: REQUEST_TIMEOUT,
@@ -350,7 +362,7 @@ impl PublicIdentity {
     pub async fn check_with_local_server(&self, port: u16) -> Result<CheckReport> {
         let web_origin = format!("http://127.0.0.1:{port}");
         self.check_at(&Servers {
-            dns_resolver: format!("{web_origin}/resolve"),
+            dns_resolver: format!("{web_origin}/resolve").parse()?,
             web_origin,
             https_only: false,
             // Long enough for a busy test machine.
@@ -376,15 +388,13 @@ impl PublicIdentity {
             format!("Run `haiai publish --domain {domain} --out DIR` again and upload the folder");
 
         let dns = async {
-            let answer = tokio::time::timeout(
-                servers.timeout,
-                fetch_dns_txt_records(&web.client, &servers.dns_resolver, domain),
-            );
+            let answer =
+                tokio::time::timeout(servers.timeout, servers.dns_resolver.agent_records(domain));
             let answer = match answer.await {
                 Ok(answer) => answer,
                 Err(_) => Err(HaiError::Message("the lookup took too long".into())),
             };
-            let dnssec = answer.as_ref().ok().map(|answer| answer.dnssec);
+            let dnssec = answer.as_ref().ok().and_then(|answer| answer.dnssec);
             (self.check_dns(answer, &setup), dnssec)
         };
         let key = async {
@@ -510,7 +520,7 @@ impl PublicIdentity {
             DnsRecordCheck::NoRecord => {
                 let named = records.iter();
                 let named: Vec<_> = named
-                    .filter_map(|record| txt_field(record, "jacs_agent_id="))
+                    .filter_map(|record| txt_field(record, "jacs_agent_id"))
                     .collect();
                 if named.contains(&agent_id.as_str()) {
                     return Err(Problem::failed(
@@ -932,13 +942,8 @@ impl Web<'_> {
                 "Serve the file at this address, without a redirect",
             );
         }
-        // The innermost cause says more than "error sending request".
-        let mut cause: &dyn std::error::Error = &error;
-        while let Some(source) = cause.source() {
-            cause = source;
-        }
         Problem::failed(
-            format!("cannot be fetched: {}", shown(&cause.to_string())),
+            format!("cannot be fetched: {}", shown(&cause_of(&error))),
             "Check that the domain points to your web server and that it has a valid certificate",
         )
     }
@@ -962,15 +967,6 @@ fn shown(text: &str) -> String {
         }
     }
     shown
-}
-
-/// The bare name that DNS records and URLs use, checked by JACS.
-fn normalize_domain(domain: &str) -> Result<String> {
-    validate_agent_domain(domain).map_err(|error| HaiError::Validation {
-        field: "domain".into(),
-        message: error.to_string(),
-    })?;
-    Ok(domain.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// Which fields of a published document differ from the one that this agent
@@ -1214,7 +1210,7 @@ mod tests {
         async fn check_within(&self, site: &Site, timeout: Duration) -> CheckReport {
             let server = site.start();
             let servers = Servers {
-                dns_resolver: server.url("/resolve"),
+                dns_resolver: server.url("/resolve").parse().unwrap(),
                 web_origin: server.base_url(),
                 https_only: false,
                 timeout,
@@ -1302,7 +1298,10 @@ mod tests {
 
         fn start(&self) -> MockServer {
             let server = MockServer::start();
-            let records = self.records.iter().map(|record| json!({"data": record}));
+            let records = self
+                .records
+                .iter()
+                .map(|record| json!({"type": 16, "data": record}));
             let answer = json!({"Status": 0, "AD": true, "Answer": records.collect::<Vec<_>>()});
             server.mock(|when, then| {
                 when.method("GET")
@@ -1804,7 +1803,7 @@ mod tests {
 
         // Nothing listens there.
         let servers = Servers {
-            dns_resolver: "http://127.0.0.1:9/resolve".into(),
+            dns_resolver: "http://127.0.0.1:9/resolve".parse().unwrap(),
             web_origin: "http://127.0.0.1:9".into(),
             https_only: false,
             timeout: Duration::from_secs(60),
@@ -1982,7 +1981,7 @@ mod tests {
 
     #[test]
     fn only_dns_names_are_domains() {
-        assert_eq!(normalize_domain("Agent.Example.com.").unwrap(), DOMAIN);
+        assert_eq!(domain_name("Agent.Example.com.").unwrap(), DOMAIN);
         for domain in [
             "",
             "https://example.com",
@@ -1991,7 +1990,7 @@ mod tests {
             "127.0.0.1",
             "a..b",
         ] {
-            assert!(normalize_domain(domain).is_err(), "{domain}");
+            assert!(domain_name(domain).is_err(), "{domain}");
         }
     }
 
