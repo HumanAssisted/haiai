@@ -157,9 +157,31 @@ export interface RegistrationResult {
   keyDirectory?: string;
   /** Path to the agent's public key PEM (set by registerNewAgent when available). */
   publicKeyPath?: string;
-  /** DNS TXT record value for _jacs.<domain> (set when registerNewAgent was called with a domain). */
+  /**
+   * The DNS record as one zone-file line: name, TTL, type and quoted value. A DNS
+   * console wants dnsOwner and dnsRecordValue instead. All three are set when
+   * registerNewAgent was called with a domain.
+   */
   dnsRecord?: string;
+  /** Name of the DNS TXT record: `_v1.agent.jacs.<domain>.` */
+  dnsOwner?: string;
+  /** Bare value of the DNS TXT record: `v=jacs; ...` */
+  dnsRecordValue?: string;
   rawResponse: Record<string, unknown>;
+}
+
+/** The DNS record to publish for an agent, as JACS builds it. */
+export interface SetupInstructions {
+  /** Name of the TXT record: `_v1.agent.jacs.<domain>.` */
+  dnsOwner: string;
+  /** Bare TXT value: `v=jacs; ...` */
+  dnsRecordValue: string;
+  /** The whole record as one zone-file line. */
+  dnsRecordBind: string;
+  /** Ready commands for bind, route53, gcloud, azure and cloudflare. */
+  providerCommands: Record<string, string>;
+  /** How to turn on DNSSEC at each provider. */
+  dnssecInstructions: Record<string, string>;
 }
 
 /** Options for key rotation. */

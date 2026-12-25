@@ -3,122 +3,92 @@ package haiai
 import (
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 // ===========================================================================
-// GetDnsRecord tests
+// DNS record tests
 // ===========================================================================
 
-func TestGetDnsRecordBasic(t *testing.T) {
-	agentJSON := `{"jacsId":"agent-123","jacsSignature":{"publicKeyHash":"hash-abc"}}`
-	record, err := GetDnsRecord(agentJSON, "example.com", 0)
+// dnsVectorAgent is one agent of the file that JACS and haiai share.
+type dnsVectorAgent struct {
+	AgentID       string `json:"agent_id"`
+	PublicKeyPEM  string `json:"public_key_pem"`
+	TxtValue      string `json:"txt_value"`
+	ZoneLine      string `json:"zone_line"`
+	PublicKeyHash string `json:"signature_public_key_hash"`
+	Algorithm     string `json:"algorithm"`
+}
+
+func loadDNSVectors(t *testing.T) (domain, recordName string, valid []dnsVectorAgent) {
+	t.Helper()
+	data, err := os.ReadFile("../fixtures/dns_record_vectors.json")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("read DNS vectors: %v", err)
 	}
-	if !strings.Contains(record, "_v1.agent.jacs.example.com.") {
-		t.Errorf("expected owner prefix, got '%s'", record)
+	var vectors struct {
+		Domain     string           `json:"domain"`
+		RecordName string           `json:"record_name"`
+		Valid      []dnsVectorAgent `json:"valid"`
 	}
-	if !strings.Contains(record, "jacs_agent_id=agent-123") {
-		t.Errorf("expected agent ID in record, got '%s'", record)
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatalf("decode DNS vectors: %v", err)
 	}
-	if !strings.Contains(record, "jacs_public_key_hash=hash-abc") {
-		t.Errorf("expected public key hash in record, got '%s'", record)
+	return vectors.Domain, vectors.RecordName, vectors.Valid
+}
+
+func TestGetSetupInstructionsReturnsTheNativeRecord(t *testing.T) {
+	domain, name, valid := loadDNSVectors(t)
+	agent := valid[0]
+	var gotDomain string
+	var gotTTL uint32
+	mock := &mockFFIClient{getSetupInstructionsFn: func(domain string, ttl uint32) (json.RawMessage, error) {
+		gotDomain, gotTTL = domain, ttl
+		return json.Marshal(map[string]interface{}{
+			"dns_owner":         name + ".",
+			"dns_record_value":  agent.TxtValue,
+			"dns_record_bind":   agent.ZoneLine,
+			"provider_commands": map[string]string{"bind": agent.ZoneLine},
+		})
+	}}
+	client := &Client{ffi: mock}
+
+	record, err := client.GetSetupInstructions(domain, 300)
+	if err != nil {
+		t.Fatalf("GetSetupInstructions: %v", err)
 	}
-	if !strings.Contains(record, "v=hai.ai") {
-		t.Errorf("expected v=hai.ai in record, got '%s'", record)
+	if gotDomain != domain || gotTTL != 300 {
+		t.Errorf("native call got domain %q and TTL %d", gotDomain, gotTTL)
+	}
+	if record.DNSOwner != name+"." || record.DNSRecordValue != agent.TxtValue ||
+		record.DNSRecordBind != agent.ZoneLine || record.ProviderCommands["bind"] != agent.ZoneLine {
+		t.Errorf("record differs from the native one: %+v", record)
+	}
+
+	if _, err := client.GetSetupInstructions(domain, 0); err != nil || gotTTL != 3600 {
+		t.Errorf("expected default TTL 3600, got %d (%v)", gotTTL, err)
 	}
 }
 
-func TestGetDnsRecordMatchesSharedFixture(t *testing.T) {
-	data, err := os.ReadFile("../fixtures/dns_txt_record.json")
-	if err != nil {
-		t.Fatalf("read DNS fixture: %v", err)
-	}
-	var fixture struct {
-		AgentJSON                map[string]interface{} `json:"agent_json"`
-		Domain                   string                 `json:"domain"`
-		TTL                      uint32                 `json:"ttl"`
-		BindRecord               string                 `json:"bind_record"`
-		PublicKeyHashField       string                 `json:"public_key_hash_field"`
-		LegacyPublicKeyHashField string                 `json:"legacy_public_key_hash_field"`
-	}
-	if err := json.Unmarshal(data, &fixture); err != nil {
-		t.Fatalf("decode DNS fixture: %v", err)
-	}
-	agentJSON, err := json.Marshal(fixture.AgentJSON)
-	if err != nil {
-		t.Fatalf("encode fixture agent JSON: %v", err)
-	}
-
-	record, err := GetDnsRecord(string(agentJSON), fixture.Domain, fixture.TTL)
-	if err != nil {
-		t.Fatalf("GetDnsRecord: %v", err)
-	}
-	if record != fixture.BindRecord {
-		t.Fatalf("DNS record drift:\n got: %s\nwant: %s", record, fixture.BindRecord)
-	}
-	if !strings.Contains(record, fixture.PublicKeyHashField+"=") {
-		t.Fatalf("record missing public key hash field %q: %s", fixture.PublicKeyHashField, record)
-	}
-	if strings.Contains(record, fixture.LegacyPublicKeyHashField+"=") {
-		t.Fatalf("record contains legacy public key hash field %q: %s", fixture.LegacyPublicKeyHashField, record)
-	}
-}
-
-func TestGetDnsRecordDefaultTTL(t *testing.T) {
-	agentJSON := `{"jacsId":"a","jacsSignature":{"publicKeyHash":"h"}}`
-	record, err := GetDnsRecord(agentJSON, "example.com", 0)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(record, " 3600 IN TXT") {
-		t.Errorf("expected default TTL 3600, got '%s'", record)
-	}
-}
-
-func TestGetDnsRecordCustomTTL(t *testing.T) {
-	agentJSON := `{"jacsId":"a","jacsSignature":{"publicKeyHash":"h"}}`
-	record, err := GetDnsRecord(agentJSON, "example.com", 300)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(record, " 300 IN TXT") {
-		t.Errorf("expected TTL 300, got '%s'", record)
-	}
-}
-
-func TestGetDnsRecordStripsDot(t *testing.T) {
-	agentJSON := `{"jacsId":"a","jacsSignature":{"publicKeyHash":"h"}}`
-	record, err := GetDnsRecord(agentJSON, "example.com.", 0)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// Should not have double dots
-	if strings.Contains(record, "example.com..") {
-		t.Errorf("double dot in record: '%s'", record)
-	}
-	if !strings.HasPrefix(record, "_v1.agent.jacs.example.com.") {
-		t.Errorf("expected properly formatted owner, got '%s'", record)
-	}
-}
-
-func TestGetDnsRecordFallbackAgentId(t *testing.T) {
-	agentJSON := `{"agentId":"fallback-id","jacsSignature":{"publicKeyHash":"h"}}`
-	record, err := GetDnsRecord(agentJSON, "example.com", 0)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(record, "jacs_agent_id=fallback-id") {
-		t.Errorf("expected fallback agentId, got '%s'", record)
-	}
-}
-
-func TestGetDnsRecordInvalidJSON(t *testing.T) {
-	_, err := GetDnsRecord("not-json", "example.com", 0)
-	if err == nil {
-		t.Fatal("expected error for invalid JSON")
+// An agent document holds no public key, so no record made from it can match.
+func TestGetDnsRecordNamesTheWorkingCall(t *testing.T) {
+	domain, _, valid := loadDNSVectors(t)
+	for _, agent := range valid {
+		document, err := json.Marshal(map[string]interface{}{
+			"jacsId":        agent.AgentID,
+			"jacsSignature": map[string]string{"publicKeyHash": agent.PublicKeyHash},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, agentJSON := range []string{string(document), "not-json"} {
+			record, err := GetDnsRecord(agentJSON, domain, 0)
+			if record != "" || err == nil || !strings.Contains(err.Error(), "Client.GetSetupInstructions") {
+				t.Errorf("expected an error that names the working call, got %q and %v", record, err)
+			}
+		}
 	}
 }
 
@@ -126,29 +96,54 @@ func TestGetDnsRecordInvalidJSON(t *testing.T) {
 // GetWellKnownJson tests
 // ===========================================================================
 
-func TestGetWellKnownJsonBasic(t *testing.T) {
-	agentJSON := `{"jacsId":"agent-123","jacsPublicKey":"-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----","jacsSignature":{"publicKeyHash":"hash-abc"}}`
-	result, err := GetWellKnownJson(agentJSON)
+// agentDocumentWithKey is an agent document of the shared vectors with its key.
+func agentDocumentWithKey(agent dnsVectorAgent) map[string]interface{} {
+	return map[string]interface{}{
+		"jacsId":        agent.AgentID,
+		"jacsVersion":   "version-1",
+		"jacsPublicKey": agent.PublicKeyPEM,
+		"jacsSignature": map[string]interface{}{
+			"publicKeyHash":    agent.PublicKeyHash,
+			"signingAlgorithm": agent.Algorithm,
+		},
+	}
+}
+
+func wellKnownJSON(t *testing.T, document map[string]interface{}) (map[string]interface{}, error) {
+	t.Helper()
+	agentJSON, err := json.Marshal(document)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if result["agentId"] != "agent-123" {
-		t.Errorf("expected agentId 'agent-123', got '%v'", result["agentId"])
-	}
-	if result["publicKeyHash"] != "hash-abc" {
-		t.Errorf("expected publicKeyHash 'hash-abc', got '%v'", result["publicKeyHash"])
-	}
-	if result["algorithm"] != "SHA-256" {
-		t.Errorf("expected algorithm 'SHA-256', got '%v'", result["algorithm"])
-	}
-	if result["publicKey"] == nil || result["publicKey"] == "" {
-		t.Error("expected publicKey to be set")
+	return GetWellKnownJson(string(agentJSON))
+}
+
+func TestGetWellKnownJsonBasic(t *testing.T) {
+	_, _, valid := loadDNSVectors(t)
+	for _, agent := range valid {
+		result, err := wellKnownJSON(t, agentDocumentWithKey(agent))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := map[string]interface{}{
+			"publicKey":     agent.PublicKeyPEM,
+			"publicKeyHash": agent.PublicKeyHash,
+			"algorithm":     agent.Algorithm,
+			"agentId":       agent.AgentID,
+			"agentVersion":  "version-1",
+		}
+		if !reflect.DeepEqual(result, want) {
+			t.Errorf("unexpected key document: %v", result)
+		}
 	}
 }
 
 func TestGetWellKnownJsonFallbackAgentId(t *testing.T) {
-	agentJSON := `{"agentId":"fallback-id","jacsSignature":{"publicKeyHash":"h"}}`
-	result, err := GetWellKnownJson(agentJSON)
+	_, _, valid := loadDNSVectors(t)
+	document := agentDocumentWithKey(valid[0])
+	delete(document, "jacsId")
+	document["agentId"] = "fallback-id"
+	result, err := wellKnownJSON(t, document)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -158,8 +153,8 @@ func TestGetWellKnownJsonFallbackAgentId(t *testing.T) {
 }
 
 func TestGetWellKnownJsonSerializesToJSON(t *testing.T) {
-	agentJSON := `{"jacsId":"agent-1","jacsSignature":{"publicKeyHash":"h1"}}`
-	result, err := GetWellKnownJson(agentJSON)
+	_, _, valid := loadDNSVectors(t)
+	result, err := wellKnownJSON(t, agentDocumentWithKey(valid[0]))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -179,14 +174,22 @@ func TestGetWellKnownJsonInvalidJSON(t *testing.T) {
 	}
 }
 
-func TestGetWellKnownJsonMissingSignature(t *testing.T) {
-	agentJSON := `{"jacsId":"agent-1"}`
-	result, err := GetWellKnownJson(agentJSON)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+// Verifiers refuse a key document without one of its fields.
+func TestGetWellKnownJsonMissingField(t *testing.T) {
+	_, _, valid := loadDNSVectors(t)
+	missing := map[string]string{
+		"jacsPublicKey": "publicKey",
+		"jacsSignature": "publicKeyHash",
+		"jacsId":        "agentId",
+		"jacsVersion":   "agentVersion",
 	}
-	// Should still work, publicKeyHash will be empty
-	if result["publicKeyHash"] != "" {
-		t.Errorf("expected empty publicKeyHash, got '%v'", result["publicKeyHash"])
+	for field, name := range missing {
+		document := agentDocumentWithKey(valid[0])
+		delete(document, field)
+		_, err := wellKnownJSON(t, document)
+		if err == nil || !strings.Contains(err.Error(), "gives no "+name+".") ||
+			!strings.Contains(err.Error(), "Client.ExportRegistrationIdentity") {
+			t.Errorf("expected an error about %s, got %v", name, err)
+		}
 	}
 }

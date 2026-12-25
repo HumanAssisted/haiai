@@ -16,6 +16,7 @@ type FFIRegistrationClient interface {
 type FFIDNSClient interface {
 	FFIRegistrationClient
 	VerifyAgentDnsRecord(domain, agentID, publicKeyPEM string) (json.RawMessage, error)
+	GetSetupInstructions(domain string, ttl uint32) (json.RawMessage, error)
 }
 
 // FFIClient defines the interface for the Rust FFI layer.

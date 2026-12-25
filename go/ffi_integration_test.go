@@ -77,7 +77,9 @@ func TestFFIClientInterfaceHasAllFixtureMethods(t *testing.T) {
 	native := reflect.TypeOf((*FFIDNSClient)(nil)).Elem()
 	legacy := reflect.TypeOf((*FFIClient)(nil)).Elem()
 	// Later methods have their own interfaces, so custom clients keep compiling.
-	optional := map[string]bool{"ExportRegistrationIdentity": true, "VerifyAgentDnsRecord": true}
+	optional := map[string]bool{
+		"ExportRegistrationIdentity": true, "VerifyAgentDnsRecord": true, "GetSetupInstructions": true,
+	}
 	for _, name := range names {
 		if _, ok := native.MethodByName(name); !ok {
 			t.Errorf("native FFI missing fixture method %s", name)

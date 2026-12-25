@@ -547,6 +547,13 @@ def test_hybrid_provision_register_and_request_auth(tmp_path, monkeypatch):
         identity = client._get_ffi().export_registration_identity()
         assert json.loads(identity["agent_json"]) == signed
         assert identity["public_key_pem"] == agent.get_public_key_pem()
+        record = client.get_setup_instructions("agent.example.com")
+        assert record["dns_owner"] == "_v1.agent.jacs.agent.example.com."
+        value = f"v=jacs; jacs_agent_id={signed['jacsId']}; alg=SHA-256; "
+        assert record["dns_record_value"].startswith(value)
+        assert record == asyncio.run(
+            AsyncHaiClient().get_setup_instructions("agent.example.com")
+        )
         header = client.build_request_auth_header("GET", f"{url}/api/v1/agents/me")
         claims = _unverified_request_auth_claims(header)
         assert claims["keyId"] == f"{signed['jacsId']}:{signed['jacsVersion']}"

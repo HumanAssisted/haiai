@@ -12,6 +12,7 @@ import type {
   BenchmarkJob,
   HelloWorldResult,
   RegistrationResult,
+  SetupInstructions,
   RotateKeysOptions,
   RotationResult,
   FreeChaoticResult,
@@ -950,6 +951,22 @@ export class HaiClient {
     });
     const data = await this.ffi.verifyAgentDocument(requestJson);
     return this.parseAdvancedVerificationResult(data);
+  }
+
+  /**
+   * The DNS record to publish for the loaded agent at a domain: its name, its
+   * bare TXT value and commands for DNS providers. JACS builds it from the
+   * loaded key.
+   */
+  async getSetupInstructions(domain: string, ttl = 3600): Promise<SetupInstructions> {
+    const data = await this.ffi.getSetupInstructions(domain, ttl);
+    return {
+      dnsOwner: data.dns_owner as string,
+      dnsRecordValue: data.dns_record_value as string,
+      dnsRecordBind: data.dns_record_bind as string,
+      providerCommands: data.provider_commands as Record<string, string>,
+      dnssecInstructions: data.dnssec_instructions as Record<string, string>,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -2420,6 +2437,8 @@ function toRegistrationResult(data: Record<string, unknown>): RegistrationResult
     keyDirectory: (data.key_directory as string) || (data.keyDirectory as string) || '',
     publicKeyPath: (data.public_key_path as string) || (data.publicKeyPath as string) || undefined,
     dnsRecord: (data.dns_record as string) || (data.dnsRecord as string) || undefined,
+    dnsOwner: (data.dns_owner as string) || undefined,
+    dnsRecordValue: (data.dns_record_value as string) || undefined,
     rawResponse: data,
   };
 }
@@ -2440,13 +2459,12 @@ function printRegistrationGuidance(
   if (keyDir) console.log(`  -> Keys saved to ${keyDir}`);
   console.log('  -> Private key encrypted using JACS_PASSWORD_FILE/JACS_PRIVATE_KEY_PASSWORD');
 
-  if (opts.domain) {
-    const dnsRecord = (data.dns_record as string) || '';
+  if (opts.domain && data.dns_record_value) {
     console.log('\n--- DNS Setup Instructions ---');
     console.log(`Add this TXT record to your domain '${opts.domain}':`);
-    console.log(`  Name:  _jacs.${opts.domain}`);
+    console.log(`  Name:  ${data.dns_owner}`);
     console.log('  Type:  TXT');
-    console.log(`  Value: ${dnsRecord || 'sha256:<your_public_key_hash>'}`);
+    console.log(`  Value: ${data.dns_record_value}`);
     console.log('DNS verification enables the pro tier.\n');
   } else {
     console.log();

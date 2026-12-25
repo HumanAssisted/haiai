@@ -352,6 +352,9 @@ impl<P: JacsProvider> JacsProvider for RemoteJacsProvider<P> {
     fn export_registration_identity(&self) -> Result<(String, String)> {
         self.inner.export_registration_identity()
     }
+    fn setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        self.inner.setup_instructions(domain, ttl)
+    }
     fn sign_string(&self, message: &str) -> Result<String> {
         self.inner.sign_string(message)
     }

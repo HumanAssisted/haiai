@@ -119,6 +119,7 @@ export type {
   ConversationTurn,
   HelloWorldResult,
   RegistrationResult,
+  SetupInstructions,
   FreeChaoticResult,
   ProRunResult,
   DnsCertifiedResult,

@@ -466,6 +466,15 @@ pub trait JacsProvider: Send + Sync {
         ))
     }
 
+    /// What JACS tells the owner to publish for this agent at `domain`, as in
+    /// [`JacsAgentLifecycle::get_setup_instructions()`]: the DNS record
+    /// (`dns_owner`, `dns_record_value`) and commands for DNS providers.
+    fn setup_instructions(&self, _domain: &str, _ttl: u32) -> Result<Value> {
+        Err(HaiError::Provider(
+            "setup instructions require a local JACS identity".into(),
+        ))
+    }
+
     /// Export the current agent document as a JSON string.
     ///
     /// **Deprecated:** Use [`JacsAgentLifecycle::export_agent_json()`] instead.
@@ -1592,6 +1601,10 @@ impl JacsProvider for Box<dyn JacsProvider> {
         (**self).export_registration_identity()
     }
 
+    fn setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        (**self).setup_instructions(domain, ttl)
+    }
+
     fn export_agent_json(&self) -> Result<String> {
         (**self).export_agent_json()
     }
@@ -1729,6 +1742,10 @@ impl JacsProvider for Box<dyn JacsMediaProvider> {
 
     fn export_registration_identity(&self) -> Result<(String, String)> {
         (**self).export_registration_identity()
+    }
+
+    fn setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        (**self).setup_instructions(domain, ttl)
     }
 
     fn export_agent_json(&self) -> Result<String> {

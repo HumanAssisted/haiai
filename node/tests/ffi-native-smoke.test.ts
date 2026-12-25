@@ -440,6 +440,13 @@ describeWhenAvailable('haiinpm native FFI smoke test', () => {
           expect(claims[field]).toEqual(expected[field]);
         }
         expect(claims.audience).toBe(audience);
+
+        const record = await client.getSetupInstructions('agent.example.com');
+        expect(record.dnsOwner).toBe('_v1.agent.jacs.agent.example.com.');
+        expect(record.dnsRecordValue).toMatch(/^v=jacs; jacs_agent_id=/);
+        expect(record.dnsRecordBind).toBe(
+          `${record.dnsOwner} 3600 IN TXT "${record.dnsRecordValue}"`,
+        );
         expect(claims.target).toBe('/api/example?q=a%20b');
 
         await expect(

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jacs::agent::boilerplate::BoilerPlate;
 use jacs::agent::document::DocumentTraits;
 use jacs::crypt::KeyManager;
+use jacs::dns::bootstrap::validate_agent_domain;
 use jacs::document::{service_from_agent, DocumentService};
 use jacs::inline;
 use jacs::simple::{self, CreateAgentParams, SimpleAgent};
@@ -365,9 +366,12 @@ impl LocalJacsProvider {
     }
 
     pub fn create_agent(params: CreateAgentParams) -> Result<simple::AgentInfo> {
+        Self::create_simple_agent(params).map(|(_, info)| info)
+    }
+
+    fn create_simple_agent(params: CreateAgentParams) -> Result<(SimpleAgent, simple::AgentInfo)> {
         let _config_env_lock = lock_jacs_config_env();
         SimpleAgent::create_with_params(params)
-            .map(|(_, info)| info)
             .map_err(|e| HaiError::Provider(format!("failed to create JACS agent: {e}")))
     }
 
@@ -413,13 +417,18 @@ impl LocalJacsProvider {
         }
 
         let requested = params.algorithm.clone();
-        let info = Self::create_agent(params)?;
+        let (agent, info) = Self::create_simple_agent(params)?;
         if info.algorithm != requested {
             return Err(HaiError::Provider(
                 "new JACS identity does not use the requested signing algorithm".into(),
             ));
         }
-        Ok(map_agent_info(info))
+        let (dns_owner, dns_record_value) = dns_name_and_value(&agent, &info)?;
+        Ok(CreateAgentResult {
+            dns_owner,
+            dns_record_value,
+            ..map_agent_info(info)
+        })
     }
 
     /// Migrate a legacy agent whose document predates a schema change.
@@ -859,6 +868,17 @@ impl LocalJacsProvider {
     }
 }
 
+/// The name and the bare value of the record in `info.dns_record`, which is a
+/// whole zone-file line. Both are empty if JACS wrote no record.
+fn dns_name_and_value(agent: &SimpleAgent, info: &simple::AgentInfo) -> Result<(String, String)> {
+    if info.dns_record.is_empty() {
+        return Ok(Default::default());
+    }
+    let setup = simple::advanced::get_setup_instructions(agent, &info.domain, 3600)
+        .map_err(|e| HaiError::Provider(format!("failed to read the DNS record: {e}")))?;
+    Ok((setup.dns_owner, setup.dns_record_value))
+}
+
 fn map_agent_info(info: simple::AgentInfo) -> CreateAgentResult {
     CreateAgentResult {
         agent_id: info.agent_id,
@@ -872,6 +892,7 @@ fn map_agent_info(info: simple::AgentInfo) -> CreateAgentResult {
         key_directory: info.key_directory,
         domain: info.domain,
         dns_record: info.dns_record,
+        ..Default::default()
     }
 }
 
@@ -1261,6 +1282,11 @@ impl JacsProvider for LocalJacsProvider {
         ))
     }
 
+    fn setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        validate_agent_domain(domain).map_err(|e| HaiError::Provider(e.to_string()))?;
+        self.get_setup_instructions(domain, ttl)
+    }
+
     fn export_agent_json(&self) -> Result<String> {
         // Export the same in-memory identity used by public_key_pem and
         // request auth. A fresh config lookup could resolve a different key.
@@ -1374,9 +1400,10 @@ impl JacsAgentLifecycle for LocalJacsProvider {
         algorithm: Option<&str>,
         config_path: Option<&str>,
     ) -> Result<Value> {
-        let (_agent, info) =
+        let (agent, info) =
             simple::advanced::quickstart(name, domain, description, algorithm, config_path)
                 .map_err(|e| HaiError::Provider(format!("quickstart failed: {e}")))?;
+        let (dns_owner, dns_record_value) = dns_name_and_value(&agent, &info)?;
 
         Ok(serde_json::json!({
             "agent_id": info.agent_id,
@@ -1390,6 +1417,8 @@ impl JacsAgentLifecycle for LocalJacsProvider {
             "key_directory": info.key_directory,
             "domain": info.domain,
             "dns_record": info.dns_record,
+            "dns_owner": dns_owner,
+            "dns_record_value": dns_record_value,
         }))
     }
 

@@ -825,6 +825,46 @@ mod tests {
         assert_eq!(check, DnsRecordCheck::NoRecord);
     }
 
+    /// What haiai prints for a new agent must pass haiai's own check.
+    #[tokio::test]
+    async fn dns_check_accepts_the_value_that_a_new_agent_gets() {
+        use crate::{CreateAgentOptions, LocalJacsProvider};
+        let domain = "agent.example.com";
+        for algorithm in ["pq2025", "ed25519", crate::HYBRID_ALGORITHM] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = |name: &str| Some(root.join(name).display().to_string());
+            let options = CreateAgentOptions {
+                name: "dns-agent".into(),
+                password: "TestPass!123".into(),
+                algorithm: Some(algorithm.into()),
+                config_path: path("jacs.config.json"),
+                data_directory: path("data"),
+                key_directory: path("keys"),
+                domain: Some(domain.into()),
+                default_storage: Some("fs".into()),
+                ..Default::default()
+            };
+            let (created, public_key_pem) = {
+                let _guard = crate::test_support::env_lock();
+                let created = LocalJacsProvider::create_agent_with_options(&options).unwrap();
+                let provider =
+                    LocalJacsProvider::from_created_agent(&created, &options.password, None);
+                (created, provider.unwrap().public_key_pem().unwrap())
+            };
+            for (value, expected) in [
+                (&created.dns_record_value, DnsRecordCheck::Verified),
+                // The zone-file line is not a value.
+                (&created.dns_record, DnsRecordCheck::NoRecord),
+            ] {
+                let resolver = resolver(domain, answer(&[value]));
+                let url = resolver.url("/resolve");
+                let check = check_agent_dns(&url, domain, &created.agent_id, &public_key_pem).await;
+                assert_eq!(check.unwrap(), expected, "{algorithm}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn another_dns_record_does_not_hide_a_good_one() {
         let vectors = dns_vectors();

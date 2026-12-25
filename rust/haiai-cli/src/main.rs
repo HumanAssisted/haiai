@@ -1657,6 +1657,10 @@ async fn main() -> anyhow::Result<()> {
             println!("  Config:   {}", result.config_path);
             println!("  Keys:     {}", result.key_directory);
             if !result.dns_record.is_empty() {
+                println!("\nDNS record to publish:");
+                println!("  Name:  {}", result.dns_owner);
+                println!("  Type:  TXT");
+                println!("  Value: {}", result.dns_record_value);
                 println!("\nDNS (BIND):\n{}", result.dns_record);
                 println!("Reminder: enable DNSSEC for the zone and publish DS at the registrar.");
             }

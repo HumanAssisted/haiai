@@ -717,6 +717,14 @@ impl HaiClient {
     }
 
     #[napi]
+    pub async fn get_setup_instructions(&self, domain: String, ttl: u32) -> Result<String> {
+        self.inner
+            .get_setup_instructions(&domain, ttl)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
     pub async fn export_agent_json(&self) -> Result<String> {
         self.inner.export_agent_json().await.map_err(to_napi_err)
     }

@@ -601,6 +601,16 @@ class HaiClient:
             email=data.get("email"),
         )
 
+    def get_setup_instructions(self, domain: str, ttl: int = 3600) -> dict[str, Any]:
+        """Return the DNS record to publish for the loaded agent at a domain.
+
+        JACS builds it from the loaded key. ``dns_owner`` is the name of the TXT
+        record and ``dns_record_value`` its bare value. ``dns_record_bind`` is the
+        same record as one zone-file line, and ``provider_commands`` holds ready
+        commands for DNS providers.
+        """
+        return self._get_ffi().get_setup_instructions(domain, ttl)
+
     # ------------------------------------------------------------------
     # key rotation
     # ------------------------------------------------------------------
@@ -2852,34 +2862,13 @@ def register_new_agent(
             "  -> Private key encrypted using JACS_PASSWORD_FILE/JACS_PRIVATE_KEY_PASSWORD"
         )
 
-        if domain:
-            dns_record = data.get("dns_record", "")
-            if dns_record:
-                print("\n--- DNS Setup Instructions ---")
-                print(f"Add this TXT record to your domain '{domain}':")
-                print(f"  Name:  _v1.agent.jacs.{domain}")
-                print("  Type:  TXT")
-                print(f"  Value: {dns_record}")
-                print("DNS verification enables the pro tier.\n")
-            else:
-                # Fallback for older Rust FFI responses that did not include
-                # dns_record. Hashing still delegates to JACS.
-                pub_key_path = Path(data.get("public_key_path", ""))
-                if pub_key_path.is_file():
-                    public_pem = pub_key_path.read_text(encoding="utf-8")
-                    key_hash = _compute_public_key_hash(public_pem)
-                    print("\n--- DNS Setup Instructions ---")
-                    print(f"Add this TXT record to your domain '{domain}':")
-                    print(f"  Name:  _v1.agent.jacs.{domain}")
-                    print("  Type:  TXT")
-                    print(
-                        "  Value: "
-                        f"v=hai.ai; jacs_agent_id={jacs_id}; alg=SHA-256; "
-                        f"enc=base64; jacs_public_key_hash={key_hash}"
-                    )
-                    print("DNS verification enables the pro tier.\n")
-                else:
-                    print()
+        if domain and data.get("dns_record_value"):
+            print("\n--- DNS Setup Instructions ---")
+            print(f"Add this TXT record to your domain '{domain}':")
+            print(f"  Name:  {data['dns_owner']}")
+            print("  Type:  TXT")
+            print(f"  Value: {data['dns_record_value']}")
+            print("DNS verification enables the pro tier.\n")
         else:
             print()
 

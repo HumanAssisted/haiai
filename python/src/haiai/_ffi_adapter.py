@@ -683,6 +683,13 @@ class FFIAdapter:
         except RuntimeError as err:
             raise map_ffi_error(err) from err
 
+    def get_setup_instructions(self, domain: str, ttl: int) -> dict[str, Any]:
+        try:
+            raw = self._native.get_setup_instructions_sync(domain, ttl)
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
     def export_agent_json(self) -> dict[str, Any]:
         try:
             raw = self._native.export_agent_json_sync()
@@ -1570,6 +1577,13 @@ class AsyncFFIAdapter:
     async def export_registration_identity(self) -> dict[str, Any]:
         try:
             raw = await self._native.export_registration_identity()
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
+    async def get_setup_instructions(self, domain: str, ttl: int) -> dict[str, Any]:
+        try:
+            raw = await self._native.get_setup_instructions(domain, ttl)
             return json.loads(raw)
         except RuntimeError as err:
             raise map_ffi_error(err) from err

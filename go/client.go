@@ -408,6 +408,28 @@ func (c *Client) PublicKeyPEM() (string, error) {
 	return pem, err
 }
 
+// GetSetupInstructions returns the DNS record to publish for the loaded agent at
+// a domain: its name, its bare TXT value and commands for DNS providers. JACS
+// builds it from the loaded key. If ttl is 0, it defaults to 3600.
+func (c *Client) GetSetupInstructions(domain string, ttl uint32) (*SetupInstructions, error) {
+	native, ok := c.ffi.(FFIDNSClient)
+	if !ok {
+		return nil, newError(ErrJacsNotLoaded, "setup instructions require a local JACS provider")
+	}
+	if ttl == 0 {
+		ttl = 3600
+	}
+	raw, err := native.GetSetupInstructions(domain, ttl)
+	if err != nil {
+		return nil, mapFFIErr(err)
+	}
+	var result SetupInstructions
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, wrapError(ErrInvalidResponse, err, "failed to decode setup instructions")
+	}
+	return &result, nil
+}
+
 // Register registers the agent with HAI. When AgentJSON is empty, the native
 // client supplies the signed document and matching public key together.
 // PublicKey is passed to FFI as raw PEM; Rust alone base64-encodes it for HTTP.

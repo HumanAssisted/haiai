@@ -71,8 +71,17 @@ pub struct CreateAgentResult {
     pub key_directory: String,
     #[serde(default)]
     pub domain: String,
+    /// The DNS record as one zone-file line: name, TTL, type and quoted value.
+    /// A DNS console wants `dns_owner` and `dns_record_value` instead. All three
+    /// are empty if the agent was created without a domain.
     #[serde(default)]
     pub dns_record: String,
+    /// The name of the DNS record, `_v1.agent.jacs.<domain>.`
+    #[serde(default)]
+    pub dns_owner: String,
+    /// The bare TXT value of the DNS record, `v=jacs; ...`
+    #[serde(default)]
+    pub dns_record_value: String,
 }
 
 /// Options for key rotation.

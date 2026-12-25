@@ -629,6 +629,15 @@ impl HaiClientWrapper {
         .to_string())
     }
 
+    /// What to publish for the loaded agent at a domain: `dns_owner` (the name)
+    /// and `dns_record_value` (the bare TXT value) of its DNS record, the same
+    /// record as one zone-file line, and commands for DNS providers.
+    pub async fn get_setup_instructions(&self, domain: &str, ttl: u32) -> HaiBindingResult<String> {
+        let client = self.inner.read().await;
+        let instructions = client.jacs_provider().setup_instructions(domain, ttl)?;
+        Ok(instructions.to_string())
+    }
+
     /// Export the agent JSON.
     pub async fn export_agent_json(&self) -> HaiBindingResult<String> {
         let client = self.inner.read().await;
@@ -3154,6 +3163,33 @@ mod tests {
         assert!(header.starts_with("JACS v2."));
     }
 
+    #[tokio::test]
+    async fn setup_instructions_need_the_local_provider() {
+        let (_temp, config_path) = write_temp_media_fixture_config();
+        let wrapper = build_media_wrapper(&config_path);
+        let setup = wrapper
+            .get_setup_instructions("agent.example.com", 300)
+            .await
+            .expect("setup instructions");
+        let setup: Value = serde_json::from_str(&setup).unwrap();
+        let (name, value) = (&setup["dns_owner"], &setup["dns_record_value"]);
+        assert_eq!(name, "_v1.agent.jacs.agent.example.com.");
+        assert_eq!(
+            setup["dns_record_bind"],
+            format!(
+                "{} 300 IN TXT \"{}\"",
+                name.as_str().unwrap(),
+                value.as_str().unwrap()
+            )
+        );
+
+        let without_key =
+            HaiClientWrapper::from_config_json_auto(r#"{"jacs_id":"bootstrap"}"#).unwrap();
+        let error = without_key.get_setup_instructions("agent.example.com", 300);
+        let error = error.await.expect_err("no local key");
+        assert!(error.message.contains("local JACS identity"), "{error:?}");
+    }
+
     #[test]
     fn request_auth_audience_config_rejects_non_string_or_empty_values() {
         for value in [Value::Null, Value::Bool(true), Value::String(String::new())] {
@@ -4160,7 +4196,7 @@ mod tests {
                     "agent_name": "requested-agent", "password": "synthetic-registration-password",
                     "algorithm": algorithm, "base_url": server.base_url(),
                     "key_directory": directory.join("keys"), "data_directory": directory.join("data"),
-                    "config_path": config_path,
+                    "config_path": config_path, "domain": "agent.example.com",
                     "registration_key": fixture["existing_identity_register"]["cases"][0]["request"]["registration_key"],
                 }).to_string()).await.expect("bootstrap result");
                 let data: Value = serde_json::from_str(&result).unwrap();
@@ -4168,6 +4204,11 @@ mod tests {
                 assert_eq!(data["registration_status"], case["expected_status"]);
                 assert_eq!(data["email"], case["expected_email"]);
                 assert_eq!(data["config_path"], config_path.to_string_lossy().as_ref());
+                // The SDKs print the name and the bare value, not the zone-file line.
+                assert_eq!(data["dns_owner"], "_v1.agent.jacs.agent.example.com.");
+                let value = data["dns_record_value"].as_str().unwrap();
+                assert!(value.starts_with("v=jacs; jacs_agent_id="), "{value}");
+                assert!(data["dns_record"].as_str().unwrap().ends_with(&format!(" IN TXT \"{value}\"")));
                 assert!(config_path.exists());
                 assert!(std::path::Path::new(data["private_key_path"].as_str().unwrap()).exists());
                 mock.assert_async().await;

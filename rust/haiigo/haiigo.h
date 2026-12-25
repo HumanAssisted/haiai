@@ -138,6 +138,7 @@ char *hai_build_auth_header(HaiClientHandle handle);
 char *hai_build_request_auth_header(HaiClientHandle handle, const char *request_json);
 char *hai_export_agent_json(HaiClientHandle handle);
 char *hai_export_registration_identity(HaiClientHandle handle);
+char *hai_get_setup_instructions(HaiClientHandle handle, const char *domain, uint32_t ttl);
 
 /* --------------------------------------------------------------------------
  * Client State (Read)

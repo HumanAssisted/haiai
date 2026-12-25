@@ -875,6 +875,30 @@ ffi_method_noarg!(
     export_registration_identity
 );
 
+#[no_mangle]
+pub extern "C" fn hai_get_setup_instructions(
+    handle: HaiClientHandle,
+    domain: *const c_char,
+    ttl: u32,
+) -> *mut c_char {
+    if handle.is_null() {
+        return to_c_string(
+            r#"{"error":{"kind":"Generic","message":"null client handle"}}"#.to_string(),
+        );
+    }
+    let client = unsafe { &*handle }.clone();
+    let domain = unsafe { c_str_to_string(domain) };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        RT.spawn(async move {
+            let r = client.get_setup_instructions(&domain, ttl).await;
+            let _ = tx.send(r);
+        });
+        to_c_string(result_to_json(rx.recv().unwrap()))
+    }));
+    result.unwrap_or_else(|_| panic_json())
+}
+
 // =============================================================================
 // FFI Methods — Client State (Read)
 // =============================================================================

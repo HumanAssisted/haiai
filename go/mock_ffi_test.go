@@ -33,6 +33,7 @@ type mockFFIClient struct {
 	// exportAgentJSONFn overrides ExportAgentJSON. Tests can override this.
 	exportAgentJSONFn            func() (json.RawMessage, error)
 	exportRegistrationIdentityFn func() (json.RawMessage, error)
+	getSetupInstructionsFn       func(domain string, ttl uint32) (json.RawMessage, error)
 	// verifyA2AArtifactFn overrides VerifyA2AArtifact. Tests can override this.
 	verifyA2AArtifactFn func(wrappedJSON string) (json.RawMessage, error)
 	// rotateKeysFn overrides RotateKeys for unit tests. If nil, falls back to doPost.
@@ -529,6 +530,13 @@ func (m *mockFFIClient) ExportRegistrationIdentity() (json.RawMessage, error) {
 		return m.exportRegistrationIdentityFn()
 	}
 	return nil, fmt.Errorf("mock: ExportRegistrationIdentity not implemented")
+}
+
+func (m *mockFFIClient) GetSetupInstructions(domain string, ttl uint32) (json.RawMessage, error) {
+	if m.getSetupInstructionsFn != nil {
+		return m.getSetupInstructionsFn(domain, ttl)
+	}
+	return nil, fmt.Errorf("mock: GetSetupInstructions not implemented")
 }
 
 func (m *mockFFIClient) ExportAgentJSON() (json.RawMessage, error) {
