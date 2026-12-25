@@ -613,6 +613,17 @@ def test_dns_record_check_is_native(entrypoint):
             FFIAdapter("{}").verify_agent_dns_record(*record)
 
 
+def test_dns_record_check_needs_no_own_agent(tmp_path, monkeypatch):
+    """Without a local agent the check still gets as far as the key."""
+    from haiai.client import _verify_dns
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("JACS_CONFIG_PATH", raising=False)
+    monkeypatch.setattr("haiai.client._client", None)
+    _, message = _verify_dns("agent.example.com", "agent-1", "not a public key")
+    assert "PUBLIC KEY" in message, message
+
+
 def _unverified_request_auth_claims(header: str) -> dict[str, Any]:
     """Inspect transport fields only; cryptographic verification stays in JACS."""
     assert re.fullmatch(r"JACS v2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", header)

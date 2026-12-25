@@ -2904,7 +2904,11 @@ def _verify_dns(domain: str, agent_id: str, public_key_pem: str) -> tuple[bool, 
     records as the other languages.
     """
     try:
-        ffi = _get_client()._get_ffi()
+        try:
+            ffi = _get_client()._get_ffi()
+        except Exception:
+            # The lookup is public, so it also works without an own agent.
+            ffi = FFIAdapter("{}")
         check = ffi.verify_agent_dns_record(domain, agent_id, public_key_pem)
     except Exception as exc:
         return False, f"DNS verification failed: {exc}"

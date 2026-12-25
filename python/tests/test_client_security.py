@@ -415,6 +415,31 @@ def test_verify_agent_reads_dns_through_rust(
     assert (message in result.errors) is not verified
 
 
+def test_verify_agent_reads_dns_without_an_own_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The record is public, so a verifier needs no agent for the lookup."""
+    from haiai.client import HaiClient, _verify_dns
+    from haiai.errors import HaiError
+
+    class MockAdapter:
+        def __init__(self, config_json: str) -> None:
+            assert json.loads(config_json) == {}
+
+        def verify_agent_dns_record(self, *_args: str) -> dict[str, Any]:
+            return {"verified": True, "message": "what Rust says"}
+
+    def no_agent(_self: HaiClient) -> None:
+        raise HaiError("ConfigFailed: Config file not found")
+
+    monkeypatch.setattr(HaiClient, "_get_ffi", no_agent)
+    monkeypatch.setattr("haiai.client.FFIAdapter", MockAdapter)
+
+    verified, message = _verify_dns("agent.example.com", "agent-1", "PEM")
+
+    assert verified, message
+
+
 def _registration_output(
     record: dict[str, str],
     domain: str,
