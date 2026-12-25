@@ -11,6 +11,12 @@
 #![cfg(feature = "jacs-crate")]
 
 use jacs::crypt::hash::hash_public_key;
+use jacs::dns::bootstrap::{
+    build_dns_record, emit_plain_bind, match_agent_txt_record, parse_agent_txt, pubkey_digest_b64,
+    record_owner, DigestEncoding,
+};
+use jacs::error::JacsError;
+use serde_json::Value;
 
 const SAMPLE_PEM_LF: &str =
     "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEABBccddee0011223344556677889900AABBCCDDEEFF==\n-----END PUBLIC KEY-----\n";
@@ -63,4 +69,81 @@ fn jacs_hash_public_key_differs_from_legacy_base64_sha256() {
         legacy, canonical,
         "legacy base64 form and canonical hex form must differ (else the bug is unfixed)"
     );
+}
+
+// -- The DNS record that JACS and haiai share --
+
+const DOMAIN: &str = "agent.example.com";
+
+/// JACS tests the same file. A failure here means that the two have drifted.
+fn vectors() -> Value {
+    serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json")).unwrap()
+}
+
+fn text<'a>(entry: &'a Value, field: &str) -> &'a str {
+    entry[field].as_str().unwrap_or_else(|| panic!("{field}"))
+}
+
+/// The raw key bytes of the agent with this algorithm.
+fn raw_key(vectors: &Value, algorithm: &str) -> Vec<u8> {
+    use base64::Engine;
+    let agents = vectors["valid"].as_array().unwrap();
+    let agent = agents.iter().find(|a| a["algorithm"] == algorithm).unwrap();
+    base64::engine::general_purpose::STANDARD
+        .decode(text(agent, "public_key_raw_base64"))
+        .unwrap()
+}
+
+/// Whether JACS accepts these TXT values for the agent and key.
+fn jacs_accepts(values: &[&str], agent_id: &str, key: &[u8]) -> Result<(), JacsError> {
+    let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+    match_agent_txt_record(&values, DOMAIN, agent_id, key).map(|_| ())
+}
+
+#[test]
+fn shared_vectors_hold_the_record_that_jacs_writes() {
+    let vectors = vectors();
+    assert_eq!(vectors["domain"], DOMAIN);
+    assert_eq!(
+        record_owner(DOMAIN),
+        format!("{}.", text(&vectors, "record_name"))
+    );
+    for agent in vectors["valid"].as_array().unwrap() {
+        let id = text(agent, "agent_id");
+        let key = raw_key(&vectors, text(agent, "algorithm"));
+        let digest = pubkey_digest_b64(&key);
+        let record = build_dns_record(DOMAIN, 3600, id, &digest, DigestEncoding::Base64);
+        assert_eq!(record.txt, text(agent, "txt_value"));
+        assert_eq!(emit_plain_bind(&record), text(agent, "zone_line"));
+        assert_eq!(
+            hash_public_key(&key),
+            text(agent, "signature_public_key_hash")
+        );
+        for form in ["txt_value", "txt_value_hex", "txt_value_with_uri"] {
+            jacs_accepts(&[text(agent, form)], id, &key).unwrap();
+        }
+    }
+}
+
+#[test]
+fn shared_vectors_hold_what_jacs_refuses() {
+    let vectors = vectors();
+    let key = raw_key(&vectors, "pq2025");
+    for record in vectors["invalid"].as_array().unwrap() {
+        let accepted = jacs_accepts(&[text(record, "txt_value")], text(record, "agent_id"), &key);
+        assert!(accepted.is_err(), "{}", record["name"]);
+    }
+    for record in vectors["valid_form_but_wrong_key"].as_array().unwrap() {
+        let key = raw_key(&vectors, text(record, "key_from"));
+        let value = text(record, "txt_value");
+        parse_agent_txt(value).unwrap();
+        assert!(jacs_accepts(&[value], text(record, "agent_id"), &key).is_err());
+    }
+    for set in vectors["record_sets"].as_array().unwrap() {
+        let key = raw_key(&vectors, text(set, "key_from"));
+        let records = set["records"].as_array().unwrap();
+        let records: Vec<&str> = records.iter().map(|r| r.as_str().unwrap()).collect();
+        let accepted = jacs_accepts(&records, text(set, "agent_id"), &key);
+        assert_eq!(accepted.is_ok(), set["matches"], "{}", set["name"]);
+    }
 }
