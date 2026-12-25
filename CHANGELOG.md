@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Check forwarded email against the signed link — 2026-12-24
+
+- `verify_email` checks each parent of a forwarded email in the attachment that the signed link (`parent_signature_hash`) names. Another attachment by the same signer no longer counts, and the reported signer comes from the checked attachment. Genuine forwards keep verifying, also when they carry other signed documents by the same agent.
+- Registry and DNS requests of the check end after 30 seconds, like the other SDK requests. An email with more than 100 forwarded parents is refused with an error. A parent that does not verify is logged as a warning with the reason.
+
 ### Update vulnerable Rust dependencies — 2026-12-24
 
 - Clear all 26 RustSec advisories in `rust/Cargo.lock`: `crypto-bigint`, `ctutils`, `h2`, `quinn-proto`, `quinn-udp`, `rmcp`, `rustls`, `rustls-webpki`, `serde_json`, `url` and `webpki-root-certs`. The Python binding moves from `pyo3` 0.28 to 0.30. APIs stay the same. Rebuild and redeploy affected binaries to pick up the fixes.

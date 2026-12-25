@@ -5,8 +5,12 @@
 //! verification, and identity binding -- without duplicating any MIME parsing
 //! or cryptography (those live in JACS).
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 pub(crate) use crate::key_format::extract_public_key_bytes;
 
+use crate::client::DEFAULT_TIMEOUT_SECS;
 use crate::error::{HaiError, Result};
 use crate::types::KeyRegistryResponse;
 use crate::types::{ChainEntry, EmailVerificationResultV2, FieldResult, FieldStatus};
@@ -20,8 +24,16 @@ pub use jacs::email::{
     ParsedAttachment, ParsedBodyPart, ParsedEmailParts, SignedHeaderEntry,
 };
 
-use jacs::crypt::hash::hash_public_key;
+use jacs::crypt::hash::{hash_bytes, hash_public_key};
 use jacs::email::{get_jacs_attachment, verify_email_content, verify_email_document};
+
+/// Time limit for each registry or DNS request of an email check.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
+
+/// Most parents that one forwarded email may have. Mail servers refuse a
+/// message as a loop after about 100 hops (RFC 5321, section 6.3), so genuine
+/// mail stays below this.
+const MAX_FORWARDED_PARENTS: usize = 100;
 
 fn convert_field_result(value: jacs::email::FieldResult) -> FieldResult {
     let json = serde_json::to_value(value).expect("FieldResult should serialize");
@@ -219,6 +231,15 @@ pub async fn verify_email(raw_email: &[u8], hai_url: &str) -> EmailVerificationR
         }
     };
 
+    let parents = linked_parents(&trusted_doc.payload, &parts);
+    if parents.len() > MAX_FORWARDED_PARENTS {
+        return EmailVerificationResultV2::err(
+            &jacs_id,
+            reputation_tier,
+            &format!("Email was forwarded more than {MAX_FORWARDED_PARENTS} times"),
+        );
+    }
+
     // Step 7: DNS verification (for pro and enterprise tiers)
     let dns_verified = if reputation_tier == "pro" || reputation_tier == "enterprise" {
         let domain = extract_domain(&from_email);
@@ -257,12 +278,29 @@ pub async fn verify_email(raw_email: &[u8], hai_url: &str) -> EmailVerificationR
     // JACS returns parent chain entries with valid=false because it lacks
     // the parent signers' public keys. We upgrade them here by looking up
     // each parent signer from the registry and verifying their signature.
+    // The first entry is the current signer, already verified. JACS follows the
+    // same signed links, so the other entries are the linked parents in order.
     let mut chain = content_result
         .chain
         .into_iter()
         .map(convert_chain_entry)
         .collect::<Vec<_>>();
-    verify_parent_chain_entries(&mut chain, &parts, hai_url, &agent).await;
+    for (entry, parent) in chain.iter_mut().skip(1).zip(&parents) {
+        match verify_parent(parent, hai_url, &agent).await {
+            Ok(()) => {
+                // Report the signer of the document that was checked.
+                entry.signer = parent.payload.headers.from.value.clone();
+                entry.jacs_id = parent.jacs_id.clone();
+                entry.valid = true;
+            }
+            Err(reason) => tracing::warn!(
+                signer = ?entry.signer,
+                jacs_id = ?entry.jacs_id,
+                %reason,
+                "Parent signature of a forwarded email was not verified"
+            ),
+        }
+    }
 
     // Recompute overall validity: fields must pass AND all chain entries valid
     let fields_valid = !field_results.iter().any(|r| r.status == FieldStatus::Fail);
@@ -283,102 +321,92 @@ pub async fn verify_email(raw_email: &[u8], hai_url: &str) -> EmailVerificationR
     }
 }
 
-/// Verify parent chain entries by looking up each signer's public key
-/// and verifying their JACS document signature.
-async fn verify_parent_chain_entries(
-    chain: &mut [ChainEntry],
-    parts: &ParsedEmailParts,
+/// The signature document of a parent of a forwarded email.
+struct LinkedParent<'a> {
+    /// The exact bytes that the signed link names.
+    json: &'a str,
+    payload: EmailSignaturePayload,
+    jacs_id: String,
+    algorithm: String,
+}
+
+impl<'a> LinkedParent<'a> {
+    fn read(attachment: &'a ParsedAttachment) -> Option<Self> {
+        let json = std::str::from_utf8(&attachment.content).ok()?;
+        let document: serde_json::Value = serde_json::from_str(json).ok()?;
+        // Documents older than the JACS envelope use `payload`. They cannot be
+        // verified here, but JACS follows their links, so this does too.
+        let payload = ["content", "payload"]
+            .iter()
+            .find_map(|field| serde_json::from_value(document.get(field)?.clone()).ok())?;
+        let signature = |field: &str| {
+            let value = document.get("jacsSignature").and_then(|s| s.get(field));
+            value.and_then(|v| v.as_str()).unwrap_or("").to_string()
+        };
+        Some(Self {
+            json,
+            payload,
+            jacs_id: signature("agentID"),
+            algorithm: signature("signingAlgorithm"),
+        })
+    }
+}
+
+/// The parents of a forwarded email, nearest first.
+///
+/// `parent_signature_hash` is signed and names the exact bytes of the parent's
+/// signature document, which names its own parent in the same way. Only the
+/// document that the link names is evidence for a parent; other attachments by
+/// the same signer are not. The list ends one past [`MAX_FORWARDED_PARENTS`].
+fn linked_parents<'a>(
+    payload: &EmailSignaturePayload,
+    parts: &'a ParsedEmailParts,
+) -> Vec<LinkedParent<'a>> {
+    let mut parents: Vec<LinkedParent<'a>> = Vec::new();
+    let Some(mut link) = payload.parent_signature_hash.clone() else {
+        return parents;
+    };
+    let documents: HashMap<String, &ParsedAttachment> = parts
+        .jacs_attachments
+        .iter()
+        .map(|att| (format!("sha256:{}", hash_bytes(&att.content)), att))
+        .collect();
+    while let Some(parent) = documents.get(&link).and_then(|att| LinkedParent::read(att)) {
+        let next = parent.payload.parent_signature_hash.clone();
+        parents.push(parent);
+        match next {
+            Some(next) if parents.len() <= MAX_FORWARDED_PARENTS => link = next,
+            _ => break,
+        }
+    }
+    parents
+}
+
+/// Verify a parent's signature document with the key that the registry lists
+/// for the parent's email address.
+async fn verify_parent(
+    parent: &LinkedParent<'_>,
     hai_url: &str,
     agent: &SimpleAgent,
-) {
-    // Skip the first chain entry (the current signer, already verified)
-    for entry in chain.iter_mut().skip(1) {
-        if entry.valid {
-            continue; // Already verified
-        }
+) -> Result<()> {
+    let refuse = |reason: &str| Err(HaiError::Provider(reason.to_string()));
 
-        // Find the parent JACS attachment raw bytes that match this signer.
-        // Parent attachments are JACS envelopes, not JacsEmailSignatureDocuments.
-        let parent_att = parts.jacs_attachments.iter().find(|att| {
-            serde_json::from_slice::<serde_json::Value>(&att.content)
-                .ok()
-                .and_then(|v| {
-                    v.get("jacsSignature")
-                        .and_then(|sig| sig.get("agentID"))
-                        .and_then(|id| id.as_str())
-                        .map(|id| id == entry.jacs_id)
-                })
-                .unwrap_or(false)
-        });
+    let registry =
+        fetch_public_key_from_registry(hai_url, &parent.payload.headers.from.value).await?;
+    if parent.jacs_id != registry.jacs_id {
+        return refuse("signer does not match the registry");
+    }
+    if !algorithms_match(&parent.algorithm, &registry.algorithm) {
+        return refuse("algorithm does not match the registry");
+    }
 
-        let Some(parent_att) = parent_att else {
-            continue; // Can't find the parent document
-        };
-
-        // Parse the parent JACS envelope for identity/algorithm checks
-        let parent_value: serde_json::Value = match serde_json::from_slice(&parent_att.content) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let parent_issuer = parent_value
-            .get("jacsSignature")
-            .and_then(|sig| sig.get("agentID"))
-            .and_then(|id| id.as_str())
-            .unwrap_or("");
-
-        let parent_content = match parent_value.get("content") {
-            Some(c) => c,
-            None => continue,
-        };
-
-        let parent_payload: EmailSignaturePayload =
-            match serde_json::from_value(parent_content.clone()) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-        let parent_algorithm = parent_value
-            .get("jacsSignature")
-            .and_then(|sig| sig.get("signingAlgorithm"))
-            .and_then(|a| a.as_str())
-            .unwrap_or("");
-
-        // Look up the parent signer's public key from the registry
-        let parent_email = &parent_payload.headers.from.value;
-        let registry = match fetch_public_key_from_registry(hai_url, parent_email).await {
-            Ok(r) => r,
-            Err(_) => continue, // Registry lookup failed, leave as invalid
-        };
-
-        // Check identity binding
-        if parent_issuer != registry.jacs_id {
-            continue; // issuer mismatch -- leave as invalid
-        }
-
-        // Check algorithm binding (matches top-level check)
-        if !algorithms_match(parent_algorithm, &registry.algorithm) {
-            continue; // algorithm mismatch -- leave as invalid
-        }
-
-        // Extract public key bytes
-        let raw_pub_key = match extract_public_key_bytes(&registry.public_key) {
-            Ok(k) => k,
-            Err(_) => continue,
-        };
-
-        // Verify the parent document using SimpleAgent::verify_with_key.
-        // This handles hash verification AND cryptographic signature check.
-        let parent_json = match std::str::from_utf8(&parent_att.content) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if agent
-            .verify_with_key(parent_json, raw_pub_key)
-            .is_ok_and(|r| r.valid)
-        {
-            entry.valid = true;
-        }
+    // SimpleAgent::verify_with_key handles hash verification AND the
+    // cryptographic signature check.
+    let public_key = extract_public_key_bytes(&registry.public_key)?;
+    match agent.verify_with_key(parent.json, public_key) {
+        Ok(result) if result.valid => Ok(()),
+        Ok(_) => refuse("signature is not valid"),
+        Err(e) => refuse(&format!("signature could not be checked: {e}")),
     }
 }
 
@@ -407,6 +435,7 @@ pub async fn fetch_public_key_from_registry(
     let client = reqwest::Client::new();
     let resp = client
         .get(&url)
+        .timeout(LOOKUP_TIMEOUT)
         .send()
         .await
         .map_err(|e| HaiError::Provider(format!("Failed to fetch public key: {e}")))?;
@@ -493,6 +522,7 @@ async fn fetch_dns_txt_records(name: &str) -> Result<Vec<String>> {
     let resp = client
         .get(&url)
         .header("Accept", "application/dns-json")
+        .timeout(LOOKUP_TIMEOUT)
         .send()
         .await
         .map_err(|e| HaiError::Provider(format!("DNS lookup failed: {e}")))?;
@@ -653,6 +683,7 @@ mod tests {
 
     // -- Tests that use JACS email functions with SimpleAgent --
 
+    use jacs::email::{add_jacs_attachment, add_jacs_attachment_named};
     use jacs::simple::CreateAgentParams;
 
     #[test]
@@ -885,6 +916,165 @@ mod tests {
             .unwrap()
             .contains("Identity mismatch"));
         assert!(result.error.as_deref().unwrap().contains("From"));
+    }
+
+    /// An agent and the address that the mock registry lists for it.
+    struct MailAgent {
+        agent: SimpleAgent,
+        email: String,
+    }
+
+    impl MailAgent {
+        fn registered(registry: &httpmock::MockServer, name: &str) -> Self {
+            let (agent, info) = SimpleAgent::ephemeral(None).unwrap();
+            let email = format!("{name}@example.com");
+            let entry = serde_json::json!({
+                "email": email,
+                "jacs_id": info.agent_id,
+                "public_key": agent.get_public_key_pem().unwrap(),
+                "algorithm": info.algorithm,
+                "reputation_tier": "free_chaotic",
+                "registered_at": "2026-01-01T00:00:00Z"
+            });
+            registry.mock(|when, then| {
+                when.method("GET")
+                    .path_includes(format!("/api/agents/keys/{name}"));
+                then.status(200).json_body(entry);
+            });
+            Self { agent, email }
+        }
+
+        /// Sign `email` and send it to `to`. A signed email becomes a forward.
+        fn send(&self, email: &[u8], to: &Self) -> Vec<u8> {
+            let text = std::str::from_utf8(email).unwrap();
+            let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+            let forward = text.contains("jacs-signature");
+            let headers: Vec<String> = headers
+                .split("\r\n")
+                .map(|line| match line.split_once(": ") {
+                    Some(("From", _)) => format!("From: {}", self.email),
+                    Some(("To", _)) => format!("To: {}", to.email),
+                    Some(("Subject", subject)) if forward => format!("Subject: Fwd: {subject}"),
+                    Some(("Message-ID", id)) => format!("Message-ID: <sent-{}", &id[1..]),
+                    _ => line.to_string(),
+                })
+                .collect();
+            let email = format!("{}\r\n\r\n{body}", headers.join("\r\n"));
+            sign_email(email.as_bytes(), &self.agent).unwrap()
+        }
+    }
+
+    const DRAFT: &[u8] = b"From: draft@example.com\r\nTo: draft@example.com\r\nSubject: Report\r\nDate: Fri, 28 Feb 2026 12:00:00 +0000\r\nMessage-ID: <report@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHere is the report.\r\n";
+
+    /// The signer and result of each chain entry.
+    fn chain_of(result: &EmailVerificationResultV2) -> Vec<(&str, bool)> {
+        let entries = result.chain.iter();
+        entries.map(|e| (e.signer.as_str(), e.valid)).collect()
+    }
+
+    #[tokio::test]
+    async fn forwarded_email_verifies_every_step() {
+        let registry = httpmock::MockServer::start();
+        let alice = MailAgent::registered(&registry, "alice");
+        let bob = MailAgent::registered(&registry, "bob");
+        let carol = MailAgent::registered(&registry, "carol");
+
+        // Alice writes to Bob, Bob forwards to Carol, Carol forwards to Alice.
+        let mail = alice.send(DRAFT, &bob);
+        let mail = bob.send(&mail, &carol);
+        let mail = carol.send(&mail, &alice);
+        let result = verify_email(&mail, &registry.base_url()).await;
+        assert_eq!(result.error, None);
+        assert_eq!(
+            chain_of(&result),
+            [
+                ("carol@example.com", true),
+                ("bob@example.com", true),
+                ("alice@example.com", true)
+            ]
+        );
+        assert!(result.valid);
+
+        // The same agent may appear more than once.
+        let mail = alice.send(&mail, &bob);
+        let result = verify_email(&mail, &registry.base_url()).await;
+        assert_eq!(result.error, None);
+        assert_eq!(result.chain.len(), 4);
+        assert_eq!(result.chain[0].jacs_id, result.chain[3].jacs_id);
+        assert!(result.valid);
+    }
+
+    #[tokio::test]
+    async fn forwarded_parent_is_the_document_that_the_link_names() {
+        let registry = httpmock::MockServer::start();
+        let alice = MailAgent::registered(&registry, "alice");
+        let bob = MailAgent::registered(&registry, "bob");
+
+        let signed = get_jacs_attachment(&alice.send(DRAFT, &bob)).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_slice(&signed).unwrap();
+        changed["content"]["headers"]["subject"]["value"] = "Another report".into();
+        let changed = changed.to_string().into_bytes();
+
+        // Both documents name Alice as signer. Bob's link names `linked`.
+        for (linked, other, valid) in [(&changed, &signed, false), (&signed, &changed, true)] {
+            let mail = add_jacs_attachment_named(DRAFT, other, "other.jacs.json").unwrap();
+            let mail = add_jacs_attachment(&mail, linked).unwrap();
+            let mail = bob.send(&mail, &alice);
+            let result = verify_email(&mail, &registry.base_url()).await;
+            assert_eq!(result.error, None);
+            assert_eq!(
+                chain_of(&result),
+                [("bob@example.com", true), ("alice@example.com", valid)]
+            );
+            assert_eq!(result.valid, valid);
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarding_chain_has_a_limit() {
+        let registry = httpmock::MockServer::start();
+        let alice = MailAgent::registered(&registry, "alice");
+        let bob = MailAgent::registered(&registry, "bob");
+        let signed = get_jacs_attachment(&alice.send(DRAFT, &bob)).unwrap();
+
+        // An email from Bob with this number of linked parents before him. JACS
+        // follows a link from an unsigned document too, so every link counts.
+        let forwarded = |count: usize| {
+            let mut document: serde_json::Value = serde_json::from_slice(&signed).unwrap();
+            document.as_object_mut().unwrap().remove("jacsSignature");
+            let mut mail = DRAFT.to_vec();
+            for step in 1..count {
+                let parent = document.to_string();
+                let name = format!("jacs-signature-{step}.json");
+                mail = add_jacs_attachment_named(&mail, parent.as_bytes(), &name).unwrap();
+                document["content"]["parent_signature_hash"] =
+                    format!("sha256:{}", hash_bytes(parent.as_bytes())).into();
+            }
+            let mail = add_jacs_attachment(&mail, document.to_string().as_bytes()).unwrap();
+            bob.send(&mail, &alice)
+        };
+
+        let mail = forwarded(MAX_FORWARDED_PARENTS);
+        let result = verify_email(&mail, &registry.base_url()).await;
+        assert_eq!(result.error, None);
+        assert_eq!(result.chain.len(), MAX_FORWARDED_PARENTS + 1);
+        assert!(!result.valid);
+
+        let mail = forwarded(MAX_FORWARDED_PARENTS + 1);
+        let result = verify_email(&mail, &registry.base_url()).await;
+        assert!(!result.valid);
+        assert!(result.error.unwrap().contains("forwarded more than 100"));
+        assert!(result.chain.is_empty());
+    }
+
+    // The paused clock moves on as soon as every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn registry_lookup_has_a_time_limit() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let lookup = fetch_public_key_from_registry(&url, "agent@example.com");
+        let result = tokio::time::timeout(LOOKUP_TIMEOUT * 2, lookup).await;
+        assert!(result.expect("the lookup ends by itself").is_err());
     }
 
     #[test]
