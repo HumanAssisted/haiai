@@ -72,16 +72,27 @@ pub struct CreateAgentResult {
     #[serde(default)]
     pub domain: String,
     /// The DNS record as one zone-file line: name, TTL, type and quoted value.
-    /// A DNS console wants `dns_owner` and `dns_record_value` instead. All three
-    /// are empty if the agent was created without a domain.
+    /// Empty if the agent was created without a domain. A DNS console wants
+    /// [`dns_owner`](Self::dns_owner) and
+    /// [`dns_record_value`](Self::dns_record_value) instead.
     #[serde(default)]
     pub dns_record: String,
-    /// The name of the DNS record, `_v1.agent.jacs.<domain>.`
-    #[serde(default)]
-    pub dns_owner: String,
-    /// The bare TXT value of the DNS record, `v=jacs; ...`
-    #[serde(default)]
-    pub dns_record_value: String,
+}
+
+// Methods and not fields, so code that builds this struct keeps compiling.
+impl CreateAgentResult {
+    /// The name of the DNS record, `_v1.agent.jacs.<domain>.`, or an empty text
+    /// without a record.
+    pub fn dns_owner(&self) -> &str {
+        self.dns_record.split(' ').next().unwrap_or_default()
+    }
+
+    /// The bare TXT value of the DNS record, `v=jacs; ...`, or an empty text
+    /// without a record.
+    pub fn dns_record_value(&self) -> String {
+        // The value stands in quotes, and in more than one pair if it is long.
+        self.dns_record.split('"').skip(1).step_by(2).collect()
+    }
 }
 
 /// Options for key rotation.
@@ -1239,6 +1250,30 @@ impl RawEmailResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn created_agent_splits_its_dns_record() {
+        // Every field is here, as in code that builds the result itself.
+        let mut created = CreateAgentResult {
+            agent_id: String::new(),
+            name: String::new(),
+            public_key_path: String::new(),
+            config_path: String::new(),
+            version: String::new(),
+            algorithm: String::new(),
+            private_key_path: String::new(),
+            data_directory: String::new(),
+            key_directory: String::new(),
+            domain: String::new(),
+            dns_record: String::new(),
+        };
+        assert_eq!(created.dns_owner(), "");
+        assert_eq!(created.dns_record_value(), "");
+        // JACS splits a value of more than 255 characters.
+        created.dns_record = r#"_v1.agent.jacs.example.com. 60 IN TXT "v=jacs; a" "b=c""#.into();
+        assert_eq!(created.dns_owner(), "_v1.agent.jacs.example.com.");
+        assert_eq!(created.dns_record_value(), "v=jacs; ab=c");
+    }
 
     #[test]
     fn registration_result_deserializes_email() {

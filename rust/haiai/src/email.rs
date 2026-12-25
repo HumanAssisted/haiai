@@ -1018,7 +1018,7 @@ mod tests {
                 (created, provider.unwrap().public_key_pem().unwrap())
             };
             for (value, expected) in [
-                (&created.dns_record_value, DnsRecordCheck::Verified),
+                (&created.dns_record_value(), DnsRecordCheck::Verified),
                 // The zone-file line is not a value.
                 (&created.dns_record, DnsRecordCheck::NoRecord),
             ] {

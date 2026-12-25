@@ -797,6 +797,8 @@ impl HaiClientWrapper {
 
         // Step 7: Build combined result
         let mut result = serde_json::to_value(&create_result)?;
+        result["dns_owner"] = create_result.dns_owner().into();
+        result["dns_record_value"] = create_result.dns_record_value().into();
         if let Some(obj) = result.as_object_mut() {
             if let Ok(reg_val) = serde_json::to_value(&reg_result) {
                 if let Some(reg_obj) = reg_val.as_object() {

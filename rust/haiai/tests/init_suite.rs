@@ -124,8 +124,8 @@ fn created_agent_gives_the_dns_name_and_value_apart() {
         options.domain = Some(domain.to_string());
         let created = LocalJacsProvider::create_agent_with_options(&options).expect("create agent");
 
-        assert_eq!(created.dns_owner, "_v1.agent.jacs.agent.example.com.");
-        let (name, value) = (&created.dns_owner, &created.dns_record_value);
+        assert_eq!(created.dns_owner(), "_v1.agent.jacs.agent.example.com.");
+        let (name, value) = (created.dns_owner(), created.dns_record_value());
         assert_eq!(
             created.dns_record,
             format!("{name} 3600 IN TXT \"{value}\"")
@@ -153,7 +153,7 @@ fn created_agent_gives_the_dns_name_and_value_apart() {
         // An existing agent gives the same record, for any provider wrapper.
         let boxed: Box<dyn JacsProvider> = Box::new(provider);
         let setup = boxed.setup_instructions(domain, 3600).expect("setup");
-        assert_eq!(setup["dns_owner"], name.as_str());
+        assert_eq!(setup["dns_owner"], name);
         assert_eq!(setup["dns_record_value"], value.as_str());
         assert_eq!(setup["dns_record_bind"], created.dns_record);
         for not_a_domain in ["", "https://agent.example.com", "a b.example.com"] {
@@ -171,12 +171,9 @@ fn agent_without_a_domain_has_no_dns_record() {
     let paths = InitPaths::new();
     let created =
         LocalJacsProvider::create_agent_with_options(&paths.to_options()).expect("create agent");
-    let record = [
-        created.dns_record,
-        created.dns_owner,
-        created.dns_record_value,
-    ];
-    assert_eq!(record, ["", "", ""]);
+    assert_eq!(created.dns_record, "");
+    assert_eq!(created.dns_owner(), "");
+    assert_eq!(created.dns_record_value(), "");
 }
 
 #[test]

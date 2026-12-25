@@ -1420,8 +1420,11 @@ mod tests {
                     agent.own_path("did.json")[1..].to_string(),
                 ]
             );
-            assert_eq!(publication.dns_record.name, agent.created.dns_owner);
-            assert_eq!(publication.dns_record.value, agent.created.dns_record_value);
+            assert_eq!(publication.dns_record.name, agent.created.dns_owner());
+            assert_eq!(
+                publication.dns_record.value,
+                agent.created.dns_record_value()
+            );
             assert!(!publication.agent_card.written);
             let reason = publication.agent_card.reason.as_deref().unwrap();
             let expected = if algorithm == "pq2025" {
@@ -1529,7 +1532,7 @@ mod tests {
                 &agent.identity.public.public_key
             ))
         );
-        let zone_line = format!("{} 3600 IN TXT \"{own_record}\"", agent.created.dns_owner);
+        let zone_line = format!("{} 3600 IN TXT \"{own_record}\"", agent.created.dns_owner());
         let older_other_key = format!("v=hai.ai; jacs_agent_id={id}; jacs_public_key_hash=00");
         let (did, description) = (
             agent.own_path("did.json"),
