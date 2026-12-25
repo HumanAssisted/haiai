@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Update vulnerable Rust dependencies — 2026-12-24
+
+- Clear all 26 RustSec advisories in `rust/Cargo.lock`: `crypto-bigint`, `ctutils`, `h2`, `quinn-proto`, `quinn-udp`, `rmcp`, `rustls`, `rustls-webpki`, `serde_json`, `url` and `webpki-root-certs`. The Python binding moves from `pyo3` 0.28 to 0.30. APIs stay the same. Rebuild and redeploy affected binaries to pick up the fixes.
+
 ### Smaller CLI downloads and faster local builds — 2026-12-23
 
 - The published `haiai` CLI is built with thin link-time optimization. On Linux x86_64 the binary goes from 54.6 MB to 45.7 MB, and the compressed download is about 11% smaller. Release builds take about 20% longer. Test builds and the language bindings are unchanged.
