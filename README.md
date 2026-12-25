@@ -195,7 +195,9 @@ not need a HAI account.
    }
    ```
    This adds a signed A2A 1.0 Agent Card. It asks for the key password, and it
-   works with `pq2025` keys, the default. The other steps need no password.
+   works with `pq2025` keys, the default. The other steps need no password. Upload
+   the folder again; `--check` then also tests the card and the two JACS documents
+   beside it.
 
 Publish again after `haiai update` and `haiai rotate`, because both make a new
 version of the agent. After `haiai rotate`, also replace the TXT record. A domain

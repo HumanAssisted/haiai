@@ -38,6 +38,7 @@ const KEY_DOCUMENT_PATH: &str = "/.well-known/jacs-pubkey.json";
 const AGENT_LIST_PATH: &str = "/.well-known/agent-descriptions";
 const CARD_PATH: &str = "/.well-known/agent-card.json";
 const JWKS_PATH: &str = "/.well-known/jwks.json";
+const DESCRIPTOR_PATH: &str = "/.well-known/jacs-agent.json";
 const EXTENSION_PATH: &str = "/.well-known/jacs-extension.json";
 
 /// The only algorithm that JACS signs an A2A 1.0 Agent Card with directly.
@@ -57,6 +58,10 @@ const MAX_REDIRECTS: usize = 2;
 /// Largest Agent Card or key set that the check reads. A card grows with the
 /// number of skills.
 const MAX_CARD_BYTES: usize = 1024 * 1024;
+
+/// What to do about a card, or a document beside it, that is not right.
+const PUBLISH_CARD_AGAIN: &str =
+    "Sign the card again with `haiai publish --a2a FILE` and upload the folder";
 
 fn provider_error(error: impl std::fmt::Display) -> HaiError {
     HaiError::Provider(error.to_string())
@@ -320,7 +325,8 @@ impl PublicIdentity {
     }
 
     /// Check that the domain publishes this agent: the DNS record, the key
-    /// document, the web identity and, if there is one, the Agent Card.
+    /// document, the web identity and, if there is one, the Agent Card with the
+    /// two JACS documents beside it.
     ///
     /// The requests go to [`DEFAULT_DNS_RESOLVER`] and to `https://{domain}`
     /// only. They carry no credentials, follow no redirect to another host, and
@@ -402,17 +408,19 @@ impl PublicIdentity {
                 }
             }
         };
-        let ((dns, dnssec), key, did, description, list, card) = tokio::join!(
+        let ((dns, dnssec), key, did, description, list, card, descriptor, extension) = tokio::join!(
             dns,
             key,
             same(&expected.did_path),
             same(&expected.description_path),
             same(AGENT_LIST_PATH),
             self.check_card(&web),
+            self.check_descriptor(&web),
+            self.check_extension(&web),
         );
 
         let url = |path: &str| format!("https://{domain}{path}");
-        let checks = vec![
+        let mut checks = vec![
             PartCheck::new("DNS record", setup.dns_owner.clone(), true, dns),
             PartCheck::new("Key document", url(KEY_DOCUMENT_PATH), true, key),
             PartCheck::new("Web identity", url(&expected.did_path), true, did),
@@ -423,8 +431,23 @@ impl PublicIdentity {
                 description,
             ),
             PartCheck::new("Agent list", url(AGENT_LIST_PATH), true, list),
-            PartCheck::new("A2A Agent Card", url(CARD_PATH), false, card),
         ];
+        let has_card = !matches!(&card, Err(problem) if problem.status == PartStatus::NotPublished);
+        checks.push(PartCheck::new(
+            "A2A Agent Card",
+            url(CARD_PATH),
+            false,
+            card,
+        ));
+        // `publish` writes these two only together with a card.
+        if has_card && self.card_refusal().is_none() {
+            for (part, path, result) in [
+                ("JACS agent descriptor", DESCRIPTOR_PATH, descriptor),
+                ("JACS A2A extension", EXTENSION_PATH, extension),
+            ] {
+                checks.push(PartCheck::new(part, url(path), false, result));
+            }
+        }
         let ok = checks.iter().all(PartCheck::passes);
         if !ok {
             let parts = checks.iter().filter(|check| !check.passes());
@@ -581,8 +604,7 @@ impl PublicIdentity {
             }
             card => card?,
         };
-        let sign_again = "Sign the card again with `haiai publish --a2a FILE` and upload the \
-                          folder, or remove the card";
+        let sign_again = format!("{PUBLISH_CARD_AGAIN}, or remove the card");
         if let Some(refusal) = self.card_refusal() {
             return Err(Problem::failed(
                 format!("a card is published that is not signed with this agent's key: {refusal}"),
@@ -598,7 +620,7 @@ impl PublicIdentity {
                         "its key set at {JWKS_PATH} cannot be used: {}",
                         problem.message
                     ),
-                    sign_again,
+                    &sign_again,
                 )
             })?;
         let mut reason = format!("{JWKS_PATH} holds no key");
@@ -613,6 +635,54 @@ impl PublicIdentity {
             format!("is not a card that this agent signed: {}", shown(&reason)),
             sign_again,
         ))
+    }
+
+    /// The descriptor beside the card must name the same agent, version and key.
+    async fn check_descriptor(&self, web: &Web<'_>) -> std::result::Result<String, Problem> {
+        let mut published = self.beside_card(web, DESCRIPTOR_PATH).await?;
+        let own = json!({
+            "agentId": self.public.jacs_id,
+            "agentVersion": self.public.jacs_version,
+            "keyAlgorithm": self.public.key_algorithm,
+            "publicKeyHash": self.public.public_key_hash,
+        });
+        if let Some(fields) = published.as_object_mut() {
+            fields.retain(|field, _| own.get(field).is_some());
+        }
+        match difference(&published, &own) {
+            None => Ok("names this agent's id, version, algorithm and key".into()),
+            Some(difference) => Err(Problem::failed(difference, PUBLISH_CARD_AGAIN)),
+        }
+    }
+
+    /// The extension document is the same for every agent and names none.
+    async fn check_extension(&self, web: &Web<'_>) -> std::result::Result<String, Problem> {
+        let published = self.beside_card(web, EXTENSION_PATH).await?;
+        if published["uri"] != A2A_JACS_EXTENSION_URI {
+            return Err(Problem::failed(
+                "is not the JACS extension that the card names",
+                PUBLISH_CARD_AGAIN,
+            ));
+        }
+        Ok("describes the JACS extension that the card names".into())
+    }
+
+    /// A document that `publish` writes together with a card. Verifiers of the
+    /// card do not need it.
+    async fn beside_card(&self, web: &Web<'_>, path: &str) -> std::result::Result<Value, Problem> {
+        web.json(path, MAX_CARD_BYTES).await.map_err(|problem| {
+            if problem.status == PartStatus::NotPublished {
+                Problem::not_published(
+                    format!(
+                        "{}; optional, the card is valid without it",
+                        problem.message
+                    ),
+                    "Upload the whole folder that `haiai publish --a2a FILE` wrote",
+                )
+            } else {
+                problem
+            }
+        })
     }
 
     fn setup_instructions(&self) -> Result<SetupInstructions> {
@@ -1274,6 +1344,8 @@ mod tests {
     }
 
     const NO_CARD: (&str, PartStatus) = ("A2A Agent Card", PartStatus::NotPublished);
+    const DESCRIPTOR: &str = "JACS agent descriptor";
+    const EXTENSION: &str = "JACS A2A extension";
 
     #[tokio::test]
     async fn what_is_published_passes_the_check_for_every_algorithm() {
@@ -1341,9 +1413,10 @@ mod tests {
         agent.identity = agent.at(DOMAIN).unwrap();
 
         let report = agent.check(&old_site).await;
-        let list = "Agent list";
+        // These two name neither a version nor a key.
+        let same = ["Agent list", EXTENSION];
         let mut old_parts = report.checks.iter().map(|check| (check.part, check.status));
-        assert!(old_parts.all(|(part, status)| part == list || status == Failed));
+        assert!(old_parts.all(|(part, status)| same.contains(&part) || status == Failed));
         assert!(part(&report, "DNS record").message.contains("another key"));
         assert!(part(&report, "Key document")
             .message
@@ -1620,6 +1693,21 @@ mod tests {
                 Failed,
                 "holds no key",
             ),
+            (
+                site.edited(DESCRIPTOR_PATH, |document| {
+                    document["agentVersion"] = json!("older");
+                    document["agentType"] = json!("not compared");
+                }),
+                DESCRIPTOR,
+                Failed,
+                "differs from this agent in: agentVersion",
+            ),
+            (
+                site.edited(EXTENSION_PATH, |document| document["uri"] = json!("other")),
+                EXTENSION,
+                Failed,
+                "not the JACS extension",
+            ),
         ];
         for (site, name, status, message) in cases {
             let report = agent.check(&site).await;
@@ -1665,6 +1753,16 @@ mod tests {
         let report = other.check(&with_card).await;
         assert_eq!(not_ok(&report).0, [(NO_CARD.0, Failed)]);
         assert!(!report.ok);
+
+        // The card counts without the two documents beside it, but the report
+        // says that they are missing.
+        let alone = site.without(DESCRIPTOR_PATH).without(EXTENSION_PATH);
+        let report = agent.check(&alone).await;
+        assert_eq!(
+            not_ok(&report).0,
+            [(DESCRIPTOR, NotPublished), (EXTENSION, NotPublished)]
+        );
+        assert!(report.ok, "{report:?}");
     }
 
     #[tokio::test]
