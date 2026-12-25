@@ -11,12 +11,13 @@ use std::time::Duration;
 
 pub(crate) use crate::key_format::extract_public_key_bytes;
 
-use crate::dns::{DnsResolver, LOOKUP_TIMEOUT};
+use crate::dns::{cause_of, DnsResolver, LOOKUP_TIMEOUT};
 use crate::error::{HaiError, Result};
 use crate::types::KeyRegistryResponse;
 use crate::types::{ChainEntry, EmailVerificationResultV2, FieldResult, FieldStatus};
 
 use jacs::simple::SimpleAgent;
+use jacs::strict_json::parse_strict_json_slice;
 use tokio::time::{timeout_at, Instant};
 
 // Re-export JACS email types for consumer convenience.
@@ -41,6 +42,11 @@ const PARENTS_TIMEOUT: Duration = Duration::from_secs(120);
 /// mail stays below this.
 const MAX_FORWARDED_PARENTS: usize = 100;
 
+/// Most bytes of a registry answer. The largest key takes about 4 KiB.
+const MAX_REGISTRY_ANSWER_BYTES: usize = 256 * 1024;
+
+const MAX_REGISTRY_REDIRECTS: usize = 5;
+
 fn convert_field_result(value: jacs::email::FieldResult) -> FieldResult {
     let json = serde_json::to_value(value).expect("FieldResult should serialize");
     serde_json::from_value(json).expect("FieldResult should match SDK schema")
@@ -61,6 +67,8 @@ fn convert_chain_entry(value: jacs::email::ChainEntry) -> ChainEntry {
 /// 5. DNS verification (for pro and enterprise tiers)
 /// 6. Content hash comparison
 /// 7. Forwarding chain verification
+///
+/// If the result is not `valid`, its `error` says why.
 ///
 /// # Arguments
 /// * `raw_email` - Raw RFC 5322 email bytes (with JACS attachment)
@@ -102,7 +110,7 @@ pub async fn verify_email_with_resolver(
     // Step 2: Parse the JACS envelope to get signer info.
     // The JACS attachment is a JACS envelope (jacsType, content, jacsSignature, ...)
     // not a JacsEmailSignatureDocument. We extract the fields we need directly.
-    let jacs_value: serde_json::Value = match serde_json::from_slice(&jacs_bytes) {
+    let jacs_value = match parse_strict_json_slice(&jacs_bytes) {
         Ok(v) => v,
         Err(e) => {
             return EmailVerificationResultV2::err(
@@ -151,7 +159,11 @@ pub async fn verify_email_with_resolver(
         .to_string();
 
     // Step 3: Fetch public key from HAI registry
-    let registry = match fetch_public_key_from_registry(hai_url, &from_email).await {
+    let registry_client = match Registry::new(hai_url) {
+        Ok(client) => client,
+        Err(e) => return EmailVerificationResultV2::err(&jacs_id, "", &e.to_string()),
+    };
+    let registry = match registry_client.key_of(&from_email).await {
         Ok(r) => r,
         Err(e) => {
             return EmailVerificationResultV2::err(
@@ -256,7 +268,7 @@ pub async fn verify_email_with_resolver(
         }
     };
 
-    let parents = linked_parents(&trusted_doc.payload, &parts);
+    let mut parents = linked_parents(&trusted_doc.payload, &parts);
     if parents.len() > MAX_FORWARDED_PARENTS {
         return EmailVerificationResultV2::err(
             &jacs_id,
@@ -311,7 +323,10 @@ pub async fn verify_email_with_resolver(
         .into_iter()
         .map(convert_chain_entry)
         .collect::<Vec<_>>();
-    let checks = verify_parents(&parents, hai_url, &agent).await;
+    // A parent without an entry could not count, so do not look it up.
+    parents.truncate(chain.len().saturating_sub(1));
+    let checks = verify_parents(&parents, &registry_client, &agent).await;
+    let mut unverified = Vec::new();
     for ((entry, parent), check) in chain.iter_mut().skip(1).zip(&parents).zip(checks) {
         match check {
             Ok(()) => {
@@ -320,12 +335,19 @@ pub async fn verify_email_with_resolver(
                 entry.jacs_id = parent.jacs_id.clone();
                 entry.valid = true;
             }
-            Err(reason) => tracing::warn!(
-                signer = ?entry.signer,
-                jacs_id = ?entry.jacs_id,
-                %reason,
-                "Parent signature of a forwarded email was not verified"
-            ),
+            Err(error) => {
+                let reason = match error {
+                    HaiError::Provider(reason) => reason,
+                    error => error.to_string(),
+                };
+                tracing::warn!(
+                    signer = ?entry.signer,
+                    jacs_id = ?entry.jacs_id,
+                    %reason,
+                    "Parent signature of a forwarded email was not verified"
+                );
+                unverified.push(format!("{:?}: {reason}", entry.signer));
+            }
         }
     }
 
@@ -341,9 +363,39 @@ pub async fn verify_email_with_resolver(
     }
 
     // Recompute overall validity: fields must pass AND all chain entries valid
-    let fields_valid = !field_results.iter().any(|r| r.status == FieldStatus::Fail);
-    let chain_valid = chain_complete && chain.iter().all(|entry| entry.valid);
-    let valid = fields_valid && chain_valid;
+    let mut reasons = Vec::new();
+    let failed = field_results.iter();
+    let failed: Vec<_> = failed
+        .filter(|result| result.status == FieldStatus::Fail)
+        .map(|result| result.field.escape_debug().to_string())
+        .collect();
+    if !failed.is_empty() {
+        reasons.push(format!(
+            "These parts of the email are not what the sender signed: {}",
+            failed.join(", ")
+        ));
+    }
+    if let [first, others @ ..] = unverified.as_slice() {
+        let others = match others.len() {
+            0 => String::new(),
+            count => format!(" ({count} more senders were not verified)"),
+        };
+        reasons.push(format!(
+            "The email was forwarded, and the signature of an earlier sender was not verified: \
+             {first}{others}"
+        ));
+    }
+    if !chain_complete {
+        reasons.push(
+            "The email was forwarded, and the signature document of an earlier sender is missing \
+             or cannot be read"
+                .into(),
+        );
+    }
+    let valid = reasons.is_empty() && chain.iter().all(|entry| entry.valid);
+    if !valid && reasons.is_empty() {
+        reasons.push("The signature of a sender was not verified".into());
+    }
 
     EmailVerificationResultV2 {
         valid,
@@ -353,7 +405,7 @@ pub async fn verify_email_with_resolver(
         dns_verified,
         field_results,
         chain,
-        error: None,
+        error: (!valid).then(|| reasons.join(". ")),
         agent_status,
         benchmarks_completed,
     }
@@ -371,7 +423,7 @@ struct LinkedParent<'a> {
 impl<'a> LinkedParent<'a> {
     fn read(attachment: &'a ParsedAttachment) -> Option<Self> {
         let json = std::str::from_utf8(&attachment.content).ok()?;
-        let document: serde_json::Value = serde_json::from_str(json).ok()?;
+        let document = parse_strict_json_slice(&attachment.content).ok()?;
         // Documents older than the JACS envelope use `payload`. They cannot be
         // verified here, but JACS follows their links, so this does too.
         let payload = ["content", "payload"]
@@ -424,14 +476,14 @@ fn linked_parents<'a>(
 /// [`PARENTS_TIMEOUT`] ends are not verified.
 async fn verify_parents(
     parents: &[LinkedParent<'_>],
-    hai_url: &str,
+    registry: &Registry<'_>,
     agent: &SimpleAgent,
 ) -> Vec<Result<()>> {
     let deadline = Instant::now() + PARENTS_TIMEOUT;
     let mut checks = Vec::with_capacity(parents.len());
     for parent in parents {
         let check = if Instant::now() < deadline {
-            timeout_at(deadline, verify_parent(parent, hai_url, agent))
+            timeout_at(deadline, verify_parent(parent, registry, agent))
                 .await
                 .ok()
         } else {
@@ -451,15 +503,19 @@ async fn verify_parents(
 /// for the parent's email address.
 async fn verify_parent(
     parent: &LinkedParent<'_>,
-    hai_url: &str,
+    registry: &Registry<'_>,
     agent: &SimpleAgent,
 ) -> Result<()> {
     let refuse = |reason: &str| Err(HaiError::Provider(reason.to_string()));
 
-    let registry =
-        fetch_public_key_from_registry(hai_url, &parent.payload.headers.from.value).await?;
+    let from = &parent.payload.headers.from.value;
+    let registry = registry.key_of(from).await?;
     if parent.jacs_id != registry.jacs_id {
         return refuse("signer does not match the registry");
+    }
+    // The key must belong to the address that the forwarded email shows.
+    if !bare_address(from).eq_ignore_ascii_case(bare_address(&registry.email)) {
+        return refuse("address does not match the registry");
     }
     if !algorithms_match(&parent.algorithm, &registry.algorithm) {
         return refuse("algorithm does not match the registry");
@@ -494,34 +550,86 @@ pub async fn fetch_public_key_from_registry(
     hai_url: &str,
     email: &str,
 ) -> Result<KeyRegistryResponse> {
-    let encoded_email =
-        percent_encoding::utf8_percent_encode(email, percent_encoding::NON_ALPHANUMERIC);
-    let url = format!("{}/api/agents/keys/{}", hai_url, encoded_email);
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .timeout(LOOKUP_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| HaiError::Provider(format!("Failed to fetch public key: {e}")))?;
+    Registry::new(hai_url)?.key_of(email).await
+}
 
-    if !resp.status().is_success() {
-        return Err(HaiError::Provider(format!(
-            "Registry returned HTTP {}",
-            resp.status().as_u16()
-        )));
+/// The key registry of one HAI server.
+struct Registry<'a> {
+    client: reqwest::Client,
+    hai_url: &'a str,
+}
+
+impl<'a> Registry<'a> {
+    fn new(hai_url: &'a str) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let same_registry = attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|from| is_same_registry(from, attempt.url()));
+                if attempt.previous().len() > MAX_REGISTRY_REDIRECTS {
+                    attempt.error("too many redirects")
+                } else if same_registry {
+                    attempt.follow()
+                } else {
+                    let target = attempt.url().origin().ascii_serialization();
+                    attempt.error(format!(
+                        "the registry redirects to {target}. If you trust that server, use it as \
+                         the HAI URL"
+                    ))
+                }
+            }))
+            .timeout(LOOKUP_TIMEOUT)
+            .build()?;
+        Ok(Self { client, hai_url })
     }
 
-    let registry: KeyRegistryResponse = resp
-        .json()
-        .await
-        .map_err(|e| HaiError::Provider(format!("Failed to parse registry response: {e}")))?;
+    async fn key_of(&self, email: &str) -> Result<KeyRegistryResponse> {
+        let encoded_email =
+            percent_encoding::utf8_percent_encode(email, percent_encoding::NON_ALPHANUMERIC);
+        let url = format!("{}/api/agents/keys/{encoded_email}", self.hai_url);
+        let failed = |error: reqwest::Error| {
+            HaiError::Provider(format!("Failed to fetch public key: {}", cause_of(&error)))
+        };
+        let mut response = self.client.get(&url).send().await.map_err(failed)?;
+        if !response.status().is_success() {
+            return Err(HaiError::Provider(format!(
+                "Registry returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
 
-    if registry.public_key.is_empty() {
-        return Err(HaiError::Provider("No public key found in registry".into()));
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_REGISTRY_ANSWER_BYTES {
+                return Err(HaiError::Provider("Registry response is too large".into()));
+            }
+        }
+        let registry: KeyRegistryResponse = serde_json::from_slice(&body)
+            .map_err(|e| HaiError::Provider(format!("Failed to parse registry response: {e}")))?;
+
+        if registry.public_key.is_empty() {
+            return Err(HaiError::Provider("No public key found in registry".into()));
+        }
+
+        Ok(registry)
     }
+}
 
-    Ok(registry)
+/// Whether a redirect stays with the registry that the user named. It may lead
+/// from http to https and between `example.com` and `www.example.com`, as on
+/// hai.ai, but never away from https.
+fn is_same_registry(from: &url::Url, to: &url::Url) -> bool {
+    if from.origin() == to.origin() {
+        return true;
+    }
+    let site = |url: &url::Url| {
+        let host = url.host_str().unwrap_or_default();
+        host.strip_prefix("www.").unwrap_or(host).to_string()
+    };
+    // `port` is `None` for the standard port of the scheme.
+    to.scheme() == "https" && (from.port(), to.port()) == (None, None) && site(from) == site(to)
 }
 
 /// What the DNS records of a domain say about one agent and its public key.
@@ -689,18 +797,21 @@ pub(crate) fn txt_field<'a>(record: &'a str, field: &str) -> Option<&'a str> {
     parts.find_map(|(name, value)| (name.trim() == field).then_some(value.trim()))
 }
 
+/// The address in a From header such as `Name <user@domain.com>`.
+fn bare_address(from: &str) -> &str {
+    from.rfind('<')
+        .and_then(|start| {
+            from[start + 1..]
+                .find('>')
+                .map(|end| &from[start + 1..start + 1 + end])
+        })
+        .unwrap_or(from)
+        .trim()
+}
+
 /// Extract the domain part from an email address.
 fn extract_domain(email: &str) -> String {
-    // Handle angle bracket formats like "Name <user@domain.com>"
-    let clean = email
-        .rfind('<')
-        .and_then(|start| {
-            email[start + 1..]
-                .find('>')
-                .map(|end| &email[start + 1..start + 1 + end])
-        })
-        .unwrap_or(email);
-
+    let clean = bare_address(email);
     clean
         .rfind('@')
         .map(|pos| &clean[pos + 1..])
@@ -1323,10 +1434,20 @@ mod tests {
         }
 
         fn with_tier(registry: &httpmock::MockServer, name: &str, tier: &str) -> Self {
+            Self::listed_as(registry, name, &format!("{name}@example.com"), tier)
+        }
+
+        /// `listed` is the address in the registry's answer for this agent.
+        fn listed_as(
+            registry: &httpmock::MockServer,
+            name: &str,
+            listed: &str,
+            tier: &str,
+        ) -> Self {
             let (agent, info) = SimpleAgent::ephemeral(None).unwrap();
             let email = format!("{name}@example.com");
             let entry = serde_json::json!({
-                "email": email,
+                "email": listed,
                 "jacs_id": info.agent_id,
                 "public_key": agent.get_public_key_pem().unwrap(),
                 "algorithm": info.algorithm,
@@ -1445,12 +1566,15 @@ mod tests {
             let mail = add_jacs_attachment(&mail, linked).unwrap();
             let mail = bob.send(&mail, &alice);
             let result = verify_email(&mail, &registry.base_url()).await;
-            assert_eq!(result.error, None);
             assert_eq!(
                 chain_of(&result),
                 [("bob@example.com", true), ("alice@example.com", valid)]
             );
             assert_eq!(result.valid, valid);
+            assert_eq!(result.error.is_none(), valid);
+            if let Some(error) = result.error {
+                assert!(error.contains("alice@example.com"), "{error}");
+            }
         }
     }
 
@@ -1468,7 +1592,8 @@ mod tests {
         // Bob's document names Alice's, which Carol does not pass on.
         let mail = add_jacs_attachment(DRAFT, &forward).unwrap();
         let result = verify_email(&carol.send(&mail, &alice), &registry.base_url()).await;
-        assert_eq!(result.error, None);
+        let missing = "signature document of an earlier sender is missing or cannot be read";
+        assert!(result.error.as_ref().unwrap().contains(missing));
         assert_eq!(
             chain_of(&result),
             [("carol@example.com", true), ("bob@example.com", true)]
@@ -1480,9 +1605,121 @@ mod tests {
         let twice = twice.replacen('{', r#"{"jacsType": "message", "#, 1);
         let mail = add_jacs_attachment(DRAFT, twice.as_bytes()).unwrap();
         let result = verify_email(&bob.send(&mail, &carol), &registry.base_url()).await;
-        assert_eq!(result.error, None);
+        assert!(result.error.as_ref().unwrap().contains(missing));
         assert_eq!(chain_of(&result), [("bob@example.com", true)]);
         assert!(!result.valid);
+    }
+
+    /// The registry's key must be the key of the address that the reader sees.
+    #[tokio::test]
+    async fn earlier_sender_must_own_the_address() {
+        for (listed, valid) in [
+            ("alice@example.com", true),
+            ("Alice@Example.com", true),
+            ("Alice <alice@example.com>", true),
+            ("mallory@example.com", false),
+            ("", false),
+        ] {
+            let registry = httpmock::MockServer::start();
+            let alice = MailAgent::listed_as(&registry, "alice", listed, "free_chaotic");
+            let bob = MailAgent::registered(&registry, "bob");
+            let mail = bob.send(&alice.send(DRAFT, &bob), &alice);
+            let result = verify_email(&mail, &registry.base_url()).await;
+            assert_eq!(result.valid, valid, "{listed}: {:?}", result.error);
+            if !valid {
+                let error = result.error.unwrap();
+                assert!(error.contains("address does not match"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_email_names_what_changed() {
+        let registry = httpmock::MockServer::start();
+        let alice = MailAgent::registered(&registry, "alice");
+        let bob = MailAgent::registered(&registry, "bob");
+        let mail = String::from_utf8(alice.send(DRAFT, &bob)).unwrap();
+        assert!(mail.contains("Subject: Report"));
+        let mail = mail.replace("Subject: Report", "Subject: Invoice");
+        let result = verify_email(mail.as_bytes(), &registry.base_url()).await;
+        assert!(!result.valid);
+        let error = result.error.unwrap();
+        assert!(error.contains("not what the sender signed"), "{error}");
+        assert!(error.contains("subject"), "{error}");
+    }
+
+    /// What JACS would refuse is refused before the registry is asked.
+    #[tokio::test]
+    async fn signature_document_must_be_strict_json() {
+        let registry = httpmock::MockServer::start();
+        let alice = MailAgent::registered(&registry, "alice");
+        let asked = registry.mock(|when, then| {
+            when.path_includes("/api/agents/keys/");
+            then.status(500);
+        });
+        let signed = get_jacs_attachment(&alice.send(DRAFT, &alice)).unwrap();
+        let signed = String::from_utf8(signed).unwrap();
+        let twice = signed.replacen('{', r#"{"jacsType": "message", "#, 1);
+        let mail = add_jacs_attachment(DRAFT, twice.as_bytes()).unwrap();
+        let result = verify_email(&mail, &registry.base_url()).await;
+        assert!(!result.valid);
+        assert!(result
+            .error
+            .unwrap()
+            .contains("Invalid JACS signature document"));
+        asked.assert_calls(0);
+    }
+
+    #[test]
+    fn registry_redirects_stay_with_the_registry() {
+        for (from, to, follow) in [
+            ("https://hai.ai/a", "https://hai.ai/b", true),
+            ("http://localhost:3000/a", "http://localhost:3000/b", true),
+            ("http://hai.ai/a", "https://hai.ai/a", true),
+            ("https://www.hai.ai/a", "https://hai.ai/a", true),
+            ("http://hai.ai/a", "https://www.hai.ai/a", true),
+            ("https://hai.ai/a", "http://hai.ai/a", false),
+            ("https://hai.ai/a", "https://example.com/a", false),
+            ("https://hai.ai/a", "https://hai.ai.example.com/a", false),
+            ("https://hai.ai/a", "https://hai.ai:8443/a", false),
+            ("http://localhost:3000/a", "https://localhost/a", false),
+        ] {
+            let url = |url: &str| url::Url::parse(url).unwrap();
+            assert_eq!(
+                is_same_registry(&url(from), &url(to)),
+                follow,
+                "{from} {to}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_answer_has_limits() {
+        let other = httpmock::MockServer::start();
+        let elsewhere = other.mock(|when, then| {
+            when.path_includes("/");
+            then.status(200).json_body(serde_json::json!({}));
+        });
+        let registry = httpmock::MockServer::start();
+        registry.mock(|when, then| {
+            when.path_includes("/large");
+            then.status(200)
+                .body(" ".repeat(MAX_REGISTRY_ANSWER_BYTES + 1));
+        });
+        registry.mock(|when, then| {
+            when.path_includes("/moved");
+            then.status(302).header("Location", other.url("/moved"));
+        });
+        let base = &registry.base_url();
+        let error = |email| async move {
+            let answer = fetch_public_key_from_registry(base, email).await;
+            answer.unwrap_err().to_string()
+        };
+        assert!(error("large").await.contains("too large"));
+        let moved = error("moved").await;
+        assert!(moved.contains(&other.base_url()), "{moved}");
+        assert!(moved.contains("use it as the HAI URL"), "{moved}");
+        elsewhere.assert_calls(0);
     }
 
     #[tokio::test]
@@ -1511,7 +1748,11 @@ mod tests {
 
         let mail = forwarded(MAX_FORWARDED_PARENTS);
         let result = verify_email(&mail, &registry.base_url()).await;
-        assert_eq!(result.error, None);
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("99 more senders were not verified"),
+            "{error}"
+        );
         assert_eq!(result.chain.len(), MAX_FORWARDED_PARENTS + 1);
         assert!(!result.valid);
 
@@ -1552,7 +1793,8 @@ mod tests {
             .collect();
 
         let started = Instant::now();
-        let checks = verify_parents(&parents, &url, &agent).await;
+        let registry = Registry::new(&url).unwrap();
+        let checks = verify_parents(&parents, &registry, &agent).await;
         assert!(started.elapsed() < PARENTS_TIMEOUT + LOOKUP_TIMEOUT);
 
         // Every parent has an answer, and the last ones say why.

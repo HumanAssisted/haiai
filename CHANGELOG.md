@@ -29,6 +29,9 @@
 
 - `verify_email` checks each parent of a forwarded email in the attachment that the signed link (`parent_signature_hash`) names. Another attachment by the same signer no longer counts, and the reported signer comes from the checked attachment. Genuine forwards keep verifying, also when they carry other signed documents by the same agent.
 - A forwarded email is `valid` only if the signature document of every parent is attached and readable. Before, the chain simply ended at a missing one. JACS keeps all of them when it signs a forward.
+- The key of an earlier sender counts only if the registry lists it for the address that the forwarded email shows. Letter case and a display name make no difference.
+- If the result is not `valid`, `error` now always says why: which parts of the email changed, which earlier sender was not verified and for what reason, or that a signature document is missing. Before, `error` was empty in these cases.
+- Signature documents are read as strict JSON, as in JACS, before the registry is asked. All registry requests of one email share one connection pool. An answer of more than 256 KiB is refused, and so is a redirect to another server, except from `http` to `https` and between a domain and its `www` name.
 - Registry and DNS requests of the check end after 30 seconds, like the other SDK requests. A DNS answer of more than 256 KiB is refused. An email with more than 100 forwarded parents is refused with an error. A parent that does not verify is logged as a warning with the reason.
 - All parents of one email together have two minutes. Parents that are left then are not verified, and the log says why.
 
