@@ -30,6 +30,7 @@ use crate::email::{check_agent_records, txt_field, DnsRecordCheck};
 use crate::error::{HaiError, Result};
 use crate::jacs_local::load_public_agent;
 use crate::key_format::{canonical_public_key, extract_public_key_bytes, normalize_public_key_pem};
+use crate::public_address::{NotPublic, PublicOnly};
 
 const KEY_DOCUMENT_PATH: &str = "/.well-known/jacs-pubkey.json";
 const AGENT_LIST_PATH: &str = "/.well-known/agent-descriptions";
@@ -185,6 +186,11 @@ pub struct CheckOptions {
     /// [`DNS_RESOLVER_ENV`](crate::dns::DNS_RESOLVER_ENV) names, or else the one
     /// of this machine.
     pub dns_resolver: Option<DnsResolver>,
+    /// Also connect to addresses that are not on the public Internet, and
+    /// through the proxy that the environment names (`HTTPS_PROXY`). For domains
+    /// of your own network. Without it the check refuses such addresses and uses
+    /// no proxy, because a proxy chooses the address itself.
+    pub allow_private_addresses: bool,
 }
 
 /// Where the check sends its requests.
@@ -193,6 +199,7 @@ struct Servers {
     /// Scheme and host of the web server. The report names the domain.
     web_origin: String,
     https_only: bool,
+    allow_private_addresses: bool,
     timeout: Duration,
 }
 
@@ -336,9 +343,10 @@ impl PublicIdentity {
     /// document, the web identity and, if there is one, the Agent Card with the
     /// two JACS documents beside it.
     ///
-    /// The requests go to the DNS resolver and to `https://{domain}` only. They
-    /// carry no credentials, follow no redirect to another host, and
-    /// end after 10 seconds. The answers are compared and never stored.
+    /// The requests go to the DNS resolver and to `https://{domain}` only, and
+    /// to a public address unless the options allow others. They carry no
+    /// credentials, follow no redirect to another host, and end after 10
+    /// seconds. The answers are compared and never stored.
     ///
     /// Everything that is wrong or missing at the domain is in the report, not
     /// in an `Err`.
@@ -351,6 +359,7 @@ impl PublicIdentity {
             dns_resolver,
             web_origin: format!("https://{}", self.domain),
             https_only: true,
+            allow_private_addresses: options.allow_private_addresses,
             timeout: REQUEST_TIMEOUT,
         })
         .await
@@ -365,6 +374,7 @@ impl PublicIdentity {
             dns_resolver: format!("{web_origin}/resolve").parse()?,
             web_origin,
             https_only: false,
+            allow_private_addresses: true,
             // Long enough for a busy test machine.
             timeout: Duration::from_secs(60),
         })
@@ -373,12 +383,16 @@ impl PublicIdentity {
 
     async fn check_at(&self, servers: &Servers) -> Result<CheckReport> {
         let domain = &self.domain;
+        let mut client = reqwest::Client::builder()
+            .https_only(servers.https_only)
+            .redirect(same_origin_redirect_policy(MAX_REDIRECTS))
+            .timeout(servers.timeout);
+        if !servers.allow_private_addresses {
+            client = client.no_proxy().dns_resolver(Arc::new(PublicOnly));
+        }
         let web = Web {
-            client: reqwest::Client::builder()
-                .https_only(servers.https_only)
-                .redirect(same_origin_redirect_policy(MAX_REDIRECTS))
-                .timeout(servers.timeout)
-                .build()?,
+            client: client.build()?,
+            no_proxy: !servers.allow_private_addresses,
             origin: &servers.web_origin,
             timeout: servers.timeout,
         };
@@ -418,15 +432,13 @@ impl PublicIdentity {
                 }
             }
         };
-        let ((dns, dnssec), key, did, description, list, card, descriptor, extension) = tokio::join!(
+        let ((dns, dnssec), key, did, description, list, card) = tokio::join!(
             dns,
             key,
             same(&expected.did_path),
             same(&expected.description_path),
             same(AGENT_LIST_PATH),
             self.check_card(&web),
-            self.check_descriptor(&web),
-            self.check_extension(&web),
         );
 
         let url = |path: &str| format!("https://{domain}{path}");
@@ -451,6 +463,8 @@ impl PublicIdentity {
         ));
         // `publish` writes these two only together with a card.
         if has_card && self.card_refusal().is_none() {
+            let (descriptor, extension) =
+                tokio::join!(self.check_descriptor(&web), self.check_extension(&web));
             for (part, path, result) in [
                 ("JACS agent descriptor", DESCRIPTOR_PATH, descriptor),
                 ("JACS A2A extension", EXTENSION_PATH, extension),
@@ -831,6 +845,8 @@ impl PartCheck {
 /// The web server that is checked.
 struct Web<'a> {
     client: reqwest::Client,
+    /// The client does not use the proxy that the environment may name.
+    no_proxy: bool,
     origin: &'a str,
     timeout: Duration,
 }
@@ -942,11 +958,36 @@ impl Web<'_> {
                 "Serve the file at this address, without a redirect",
             );
         }
+        if let Some(refused) = find_cause::<NotPublic>(&error) {
+            return Problem::failed(
+                format!("was not fetched: {refused}"),
+                "Let the domain lead to a public web server. If it is for your own network only, \
+                 check it with --allow-private-addresses",
+            );
+        }
+        let mut next_step = String::from(
+            "Check that the domain points to your web server and that it has a valid certificate",
+        );
+        let proxies = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+        if self.no_proxy && proxies.iter().any(|name| std::env::var_os(name).is_some()) {
+            next_step.push_str(
+                ". This check did not use your proxy, because a proxy chooses the address itself. \
+                 To use it, add --allow-private-addresses",
+            );
+        }
         Problem::failed(
             format!("cannot be fetched: {}", shown(&cause_of(&error))),
-            "Check that the domain points to your web server and that it has a valid certificate",
+            next_step,
         )
     }
+}
+
+/// The first cause of this type behind an error.
+fn find_cause<'a, T: std::error::Error + 'static>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a T> {
+    let causes = std::iter::successors(Some(error), |error| error.source());
+    causes.into_iter().find_map(|error| error.downcast_ref())
 }
 
 /// Text from a server, safe to print on a terminal.
@@ -1213,6 +1254,7 @@ mod tests {
                 dns_resolver: server.url("/resolve").parse().unwrap(),
                 web_origin: server.base_url(),
                 https_only: false,
+                allow_private_addresses: true,
                 timeout,
             };
             self.identity.check_at(&servers).await.unwrap()
@@ -1806,6 +1848,7 @@ mod tests {
             dns_resolver: "http://127.0.0.1:9/resolve".parse().unwrap(),
             web_origin: "http://127.0.0.1:9".into(),
             https_only: false,
+            allow_private_addresses: true,
             timeout: Duration::from_secs(60),
         };
         let report = agent.identity.check_at(&servers).await.unwrap();
@@ -1822,6 +1865,60 @@ mod tests {
         };
         let report = agent.identity.check_at(&servers).await.unwrap();
         assert!(!report.ok);
+    }
+
+    /// The address decides, not the name: `localhost` stands for any domain whose
+    /// name servers point into the network of the user.
+    #[tokio::test]
+    async fn check_connects_to_public_addresses_only() {
+        let agent = TestAgent::new("ed25519");
+        let site = agent.site(false);
+        for allowed in [false, true] {
+            let server = site.start();
+            let servers = Servers {
+                dns_resolver: server.url("/resolve").parse().unwrap(),
+                web_origin: format!("http://localhost:{}", server.port()),
+                https_only: false,
+                allow_private_addresses: allowed,
+                timeout: Duration::from_secs(60),
+            };
+            let report = agent.identity.check_at(&servers).await.unwrap();
+            assert_eq!(report.ok, allowed, "{report:?}");
+            // The user chose the DNS resolver, so it may be anywhere.
+            assert_eq!(part(&report, "DNS record").status, PartStatus::Ok);
+            let key = part(&report, "Key document");
+            if !allowed {
+                assert_eq!(key.status, PartStatus::Failed);
+                assert!(key
+                    .message
+                    .contains("not an address of the public Internet"));
+                let next_step = key.next_step.as_deref().unwrap();
+                assert!(next_step.contains("--allow-private-addresses"), "{key:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn documents_beside_a_card_are_fetched_only_with_a_card() {
+        let agent = TestAgent::new("pq2025");
+        let server = agent.site(false).start();
+        let fetched = [DESCRIPTOR_PATH, EXTENSION_PATH].map(|path| {
+            server.mock(|when, then| {
+                when.path(path);
+                then.status(404);
+            })
+        });
+        let servers = Servers {
+            dns_resolver: server.url("/resolve").parse().unwrap(),
+            web_origin: server.base_url(),
+            https_only: false,
+            allow_private_addresses: true,
+            timeout: Duration::from_secs(60),
+        };
+        assert!(agent.identity.check_at(&servers).await.unwrap().ok);
+        for document in fetched {
+            document.assert_calls(0);
+        }
     }
 
     #[test]

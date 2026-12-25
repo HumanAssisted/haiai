@@ -180,6 +180,11 @@ enum Commands {
         )]
         dns_resolver: Option<haiai::dns::DnsResolver>,
 
+        /// With --check: for a domain of your own network. Also connect to addresses that are not
+        /// on the public Internet, and through your proxy (HTTPS_PROXY)
+        #[arg(long, requires = "check", conflicts_with = "out")]
+        allow_private_addresses: bool,
+
         /// Also sign an A2A 1.0 Agent Card for the service that this JSON file describes
         #[arg(long, value_name = "FILE")]
         a2a: Option<std::path::PathBuf>,
@@ -1745,6 +1750,7 @@ async fn main() -> anyhow::Result<()> {
             out,
             check,
             dns_resolver,
+            allow_private_addresses,
             a2a,
             provider,
             json,
@@ -1758,6 +1764,7 @@ async fn main() -> anyhow::Result<()> {
                 _ => {
                     let mut options = haiai::publish::CheckOptions::default();
                     options.dns_resolver = dns_resolver;
+                    options.allow_private_addresses = allow_private_addresses;
                     publish_cmd::handle_check(domain, &options, json).await?
                 }
             };
@@ -3603,11 +3610,12 @@ mod tests {
                 out,
                 check,
                 dns_resolver,
+                allow_private_addresses,
                 a2a,
                 provider,
                 json,
             } => {
-                assert!(dns_resolver.is_none());
+                assert!(dns_resolver.is_none() && !allow_private_addresses);
                 assert_eq!(domain.as_deref(), Some("agent.example.com"));
                 assert_eq!(out, Some("public".into()));
                 assert!(!check && json);
@@ -3626,8 +3634,10 @@ mod tests {
             assert!(Cli::try_parse_from(check(resolver)).is_ok(), "{resolver}");
         }
         assert!(Cli::try_parse_from(check("http://dns.google/resolve")).is_err());
-        let resolver = ["--dns-resolver", "system"];
-        assert!(Cli::try_parse_from(write.iter().chain(&resolver)).is_err());
+        for flag in ["--dns-resolver=system", "--allow-private-addresses"] {
+            assert!(Cli::try_parse_from(["haiai", "publish", "--check", flag]).is_ok());
+            assert!(Cli::try_parse_from(write.iter().chain(&[flag])).is_err());
+        }
     }
 
     #[test]

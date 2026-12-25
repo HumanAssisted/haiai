@@ -154,7 +154,15 @@ pub(crate) fn domain_name(domain: &str) -> Result<String> {
         field: "domain".into(),
         message: error.to_string(),
     })?;
-    Ok(ascii.trim_end_matches('.').to_ascii_lowercase())
+    let name = ascii.trim_end_matches('.').to_ascii_lowercase();
+    // A URL with a host such as `2130706433` or `0x7f.1` leads to an address.
+    if let Ok(Host::Ipv4(_) | Host::Ipv6(_)) = Host::parse(&name) {
+        return Err(HaiError::Validation {
+            field: "domain".into(),
+            message: format!("{name} is an IP address, not a DNS name"),
+        });
+    }
+    Ok(name)
 }
 
 fn lookup_failed(reason: impl fmt::Display) -> HaiError {
@@ -391,6 +399,8 @@ mod tests {
             "example.com/x",
             "a@b",
             "127.0.0.1",
+            "2130706433",
+            "0x7f.1",
             "a..b",
             "\u{ff11}27.0.0.1",
         ] {

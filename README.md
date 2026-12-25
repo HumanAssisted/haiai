@@ -182,7 +182,9 @@ not need a HAI account.
    ```
    Every part is `ok`, `FAILED` or `not published`, with what to do next. The exit
    code is 0 only if all required parts are ok and nothing failed. `--json` prints
-   the same as JSON.
+   the same as JSON. The check connects to public addresses only. For a domain of
+   your own network, or if this machine needs a proxy, add
+   `--allow-private-addresses`.
 4. **Only if your agent offers an A2A service**, describe the service in a file
    such as `service.json`, and run `haiai publish --out ./public --a2a service.json`:
    ```json
