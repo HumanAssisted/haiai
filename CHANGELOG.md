@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### One DNS record for JACS and haiai — 2026-12-24
+
+- The email check accepts the DNS record that JACS tells an owner to publish (`v=jacs; ...; jac_public_key_hash=...`), for the agent id that the registry returned. Until now it accepted only the older haiai form (`v=hai.ai; ...; jacs_public_key_hash=...`), which still counts unless it names another agent. Unrelated and outdated records at the same name no longer hide a good one, and a long record that arrives in several pieces is joined. If JACS finds a broken or contradictory `v=jacs` record for the agent, the check fails, as it does in JACS.
+- New in Rust: `haiai::email::verify_agent_dns_record` checks a domain, an agent id and a public key, and tells a missing record from another key and from a broken record. `verify_dns_public_key` still checks the older form only.
+
 ### Check forwarded email against the signed link — 2026-12-24
 
 - `verify_email` checks each parent of a forwarded email in the attachment that the signed link (`parent_signature_hash`) names. Another attachment by the same signer no longer counts, and the reported signer comes from the checked attachment. Genuine forwards keep verifying, also when they carry other signed documents by the same agent.

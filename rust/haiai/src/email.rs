@@ -6,11 +6,12 @@
 //! or cryptography (those live in JACS).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 pub(crate) use crate::key_format::extract_public_key_bytes;
 
-use crate::client::DEFAULT_TIMEOUT_SECS;
+use crate::client::{DEFAULT_DNS_RESOLVER, DEFAULT_TIMEOUT_SECS};
 use crate::error::{HaiError, Result};
 use crate::types::KeyRegistryResponse;
 use crate::types::{ChainEntry, EmailVerificationResultV2, FieldResult, FieldStatus};
@@ -25,7 +26,9 @@ pub use jacs::email::{
 };
 
 use jacs::crypt::hash::{hash_bytes, hash_public_key};
+use jacs::dns::bootstrap::{record_matches_public_key, record_owner, select_agent_txt_records};
 use jacs::email::{get_jacs_attachment, verify_email_content, verify_email_document};
+use jacs::error::JacsError;
 
 /// Time limit for each registry or DNS request of an email check.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
@@ -60,6 +63,14 @@ fn convert_chain_entry(value: jacs::email::ChainEntry) -> ChainEntry {
 /// * `raw_email` - Raw RFC 5322 email bytes (with JACS attachment)
 /// * `hai_url` - HAI server URL for registry lookup (e.g., "https://hai.ai")
 pub async fn verify_email(raw_email: &[u8], hai_url: &str) -> EmailVerificationResultV2 {
+    verify_email_with_resolver(raw_email, hai_url, DEFAULT_DNS_RESOLVER).await
+}
+
+async fn verify_email_with_resolver(
+    raw_email: &[u8],
+    hai_url: &str,
+    dns_resolver: &str,
+) -> EmailVerificationResultV2 {
     let hai_url = hai_url.trim_end_matches('/');
 
     // Step 1: Extract the JACS signature attachment to get metadata
@@ -243,13 +254,14 @@ pub async fn verify_email(raw_email: &[u8], hai_url: &str) -> EmailVerificationR
     // Step 7: DNS verification (for pro and enterprise tiers)
     let dns_verified = if reputation_tier == "pro" || reputation_tier == "enterprise" {
         let domain = extract_domain(&from_email);
-        match verify_dns_public_key(&domain, &registry.public_key).await {
-            Ok(verified) => {
-                if !verified {
+        let agent_id = &registry.jacs_id;
+        match check_agent_dns(dns_resolver, &domain, agent_id, &registry.public_key).await {
+            Ok(check) => {
+                if !check.is_verified() {
                     return EmailVerificationResultV2::err(
                         &jacs_id,
                         reputation_tier,
-                        "DNS public key hash does not match registry key",
+                        &format!("DNS public key hash does not match registry key: {check}"),
                     );
                 }
                 Some(true)
@@ -459,21 +471,109 @@ pub async fn fetch_public_key_from_registry(
     Ok(registry)
 }
 
-/// Verify that a DNS TXT record at `_v1.agent.jacs.{domain}` contains
-/// a `jacs_public_key_hash=` value matching JACS's canonical public-key
-/// hash of the supplied PEM.
+/// What the DNS records of a domain say about one agent and its public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsRecordCheck {
+    /// The JACS record for this agent names this key.
+    Verified,
+    /// A record in the older haiai form names this key.
+    VerifiedOlderForm,
+    /// There is no record for this agent. Records of other agents may exist.
+    NoRecord,
+    /// The records for this agent name other keys.
+    OtherKey,
+    /// A JACS record for this agent is broken, or two contradict each other.
+    Refused(String),
+}
+
+impl DnsRecordCheck {
+    /// Whether DNS names this key for this agent.
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified | Self::VerifiedOlderForm)
+    }
+}
+
+impl fmt::Display for DnsRecordCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Verified => f.write_str("the DNS record for this agent names this key"),
+            Self::VerifiedOlderForm => {
+                f.write_str("a DNS record in the older haiai form names this key")
+            }
+            Self::NoRecord => f.write_str("there is no DNS record for this agent"),
+            Self::OtherKey => f.write_str("the DNS record for this agent names another key"),
+            Self::Refused(reason) => write!(f, "the DNS record for this agent is broken: {reason}"),
+        }
+    }
+}
+
+/// Check that DNS names this public key for this agent.
 ///
-/// The expected hash is produced by [`jacs::crypt::hash::hash_public_key`]
-/// — BOM-detected UTF-8, line-ending-normalized, lowercase hex SHA-256.
-/// This is the same value JACS itself publishes in `jacsSignature.publicKeyHash`,
-/// so any DNS TXT record produced by a JACS-signing agent will match here.
+/// The record is the TXT value that JACS tells an owner to publish at
+/// `_v1.agent.jacs.{domain}`:
+/// `v=jacs; jacs_agent_id=...; alg=SHA-256; enc=...; jac_public_key_hash=...`,
+/// with a digest of the raw key bytes. JACS reads it. Records of other agents
+/// and unrelated TXT values are ignored. If a JACS record for this agent is
+/// broken, or two contradict each other, none is accepted.
+///
+/// A record for this agent in the older haiai form also counts; see
+/// [`verify_dns_public_key`].
+///
+/// Returns `Err` if the PEM is not one public key or the DNS lookup fails.
+pub async fn verify_agent_dns_record(
+    domain: &str,
+    agent_id: &str,
+    public_key_pem: &str,
+) -> Result<DnsRecordCheck> {
+    check_agent_dns(DEFAULT_DNS_RESOLVER, domain, agent_id, public_key_pem).await
+}
+
+async fn check_agent_dns(
+    resolver: &str,
+    domain: &str,
+    agent_id: &str,
+    public_key_pem: &str,
+) -> Result<DnsRecordCheck> {
+    let public_key = extract_public_key_bytes(public_key_pem)?;
+    let records = fetch_dns_txt_records(resolver, domain).await?;
+    let check = match select_agent_txt_records(&records, domain, agent_id) {
+        Ok(selected) => {
+            let mut selected = selected.iter();
+            if selected.any(|record| record_matches_public_key(record, &public_key)) {
+                return Ok(DnsRecordCheck::Verified);
+            }
+            DnsRecordCheck::OtherKey
+        }
+        Err(JacsError::DnsRecordMissing { .. }) => DnsRecordCheck::NoRecord,
+        Err(JacsError::DnsRecordInvalid { reason, .. }) => {
+            return Ok(DnsRecordCheck::Refused(reason))
+        }
+        Err(e) => return Ok(DnsRecordCheck::Refused(e.to_string())),
+    };
+
+    // An older record that names another agent says nothing about this one.
+    let older = records.into_iter().filter(|record| {
+        txt_field(record, "jacs_agent_id=").is_none_or(|named_agent| named_agent == agent_id)
+    });
+    if dns_txt_records_verify_public_key(&older.collect::<Vec<_>>(), public_key_pem) {
+        return Ok(DnsRecordCheck::VerifiedOlderForm);
+    }
+    Ok(check)
+}
+
+/// Verify the older haiai form of the DNS record: a TXT value at
+/// `_v1.agent.jacs.{domain}` with a `jacs_public_key_hash=` field.
+///
+/// The expected hash is [`jacs::crypt::hash::hash_public_key`] over the PEM
+/// text -- BOM-detected UTF-8, line-ending-normalized, lowercase hex SHA-256.
+/// Older haiai releases told owners to publish it. The record that JACS writes
+/// holds another digest, over the raw key bytes, so it never matches here; use
+/// [`verify_agent_dns_record`], which accepts both.
 ///
 /// Returns `Ok(true)` if verified, `Ok(false)` if the hash doesn't match,
 /// or `Err` if the DNS lookup fails.
 pub async fn verify_dns_public_key(domain: &str, public_key_pem: &str) -> Result<bool> {
-    // Query DNS TXT record at _v1.agent.jacs.{domain} using DNS-over-HTTPS.
-    let txt_name = format!("_v1.agent.jacs.{domain}");
-    let txt_records = fetch_dns_txt_records(&txt_name).await?;
+    let txt_records = fetch_dns_txt_records(DEFAULT_DNS_RESOLVER, domain).await?;
     Ok(dns_txt_records_verify_public_key(
         &txt_records,
         public_key_pem,
@@ -482,40 +582,32 @@ pub async fn verify_dns_public_key(domain: &str, public_key_pem: &str) -> Result
 
 fn dns_txt_records_verify_public_key(records: &[String], public_key_pem: &str) -> bool {
     // Compute expected hash via JACS's canonical helper. Per CLAUDE.md Rule 1
-    // (delegate all crypto to JACS) we MUST NOT recompute SHA-256 locally —
-    // the previous local implementation produced base64-of-raw-PEM, which
-    // never matched the hex-with-CRLF-normalization values published by JACS
-    // and silently rejected every legitimate agent (Issue 012).
+    // (delegate all crypto to JACS) we MUST NOT recompute SHA-256 locally.
     let expected_hash = hash_public_key(public_key_pem);
 
-    for record in records {
-        if let Some(matches) = dns_txt_record_matches_expected_hash(record, &expected_hash) {
-            return matches;
-        }
-    }
-
-    // No jacs_public_key_hash field found in any TXT record
-    false
+    // Another record at the same name must not hide a good one.
+    records
+        .iter()
+        .any(|record| dns_txt_record_matches_expected_hash(record, &expected_hash))
 }
 
-fn dns_txt_record_matches_expected_hash(record: &str, expected_hash: &str) -> Option<bool> {
-    for part in record.split(';') {
-        let part = part.trim();
-        if let Some(hash_value) = part.strip_prefix("jacs_public_key_hash=") {
-            return Some(hash_value.trim() == expected_hash);
-        }
-    }
-
-    None
+fn dns_txt_record_matches_expected_hash(record: &str, expected_hash: &str) -> bool {
+    txt_field(record, "jacs_public_key_hash=") == Some(expected_hash)
 }
 
-/// Fetch DNS TXT records using DNS-over-HTTPS.
-async fn fetch_dns_txt_records(name: &str) -> Result<Vec<String>> {
-    use crate::client::DEFAULT_DNS_RESOLVER;
+/// The value of a field such as `jacs_agent_id=` in a record of the older form.
+fn txt_field<'a>(record: &'a str, field: &str) -> Option<&'a str> {
+    let mut parts = record.split(';');
+    parts.find_map(|part| part.trim().strip_prefix(field).map(str::trim))
+}
+
+/// Fetch the TXT records at `_v1.agent.jacs.{domain}` using DNS-over-HTTPS.
+async fn fetch_dns_txt_records(resolver: &str, domain: &str) -> Result<Vec<String>> {
+    let name = record_owner(domain);
     let url = format!(
         "{}?name={}&type=TXT",
-        DEFAULT_DNS_RESOLVER,
-        percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC)
+        resolver,
+        percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC)
     );
 
     let client = reqwest::Client::new();
@@ -539,18 +631,46 @@ async fn fetch_dns_txt_records(name: &str) -> Result<Vec<String>> {
         .await
         .map_err(|e| HaiError::Provider(format!("Failed to parse DNS response: {e}")))?;
 
+    // 0 is an answer, 3 means that the name does not exist. Anything else, such
+    // as a failed DNSSEC check, says nothing about the record.
+    let status = body.get("Status").and_then(|s| s.as_u64()).unwrap_or(0);
+    if status != 0 && status != 3 {
+        return Err(HaiError::Provider(format!(
+            "DNS lookup returned status {status}"
+        )));
+    }
+
     let mut records = Vec::new();
     if let Some(answers) = body.get("Answer").and_then(|a| a.as_array()) {
         for answer in answers {
             if let Some(data) = answer.get("data").and_then(|d| d.as_str()) {
-                // DNS TXT data is often quoted; strip outer quotes
-                let clean = data.trim_matches('"');
-                records.push(clean.to_string());
+                records.push(join_txt_pieces(data));
             }
         }
     }
 
     Ok(records)
+}
+
+/// The value of a TXT record as a resolver writes it. DNS holds a long value in
+/// pieces of up to 255 characters. Some resolvers join them, others send
+/// `"first piece" "second piece"`.
+fn join_txt_pieces(data: &str) -> String {
+    if !data.starts_with('"') {
+        return data.to_string();
+    }
+    let mut value = String::new();
+    let mut in_piece = false;
+    let mut chars = data.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_piece = !in_piece,
+            '\\' => value.extend(chars.next()),
+            _ if in_piece => value.push(c),
+            _ => {}
+        }
+    }
+    value
 }
 
 /// Extract the domain part from an email address.
@@ -628,41 +748,150 @@ mod tests {
         assert!(r.dns_verified.is_none());
     }
 
-    #[test]
-    fn dns_txt_record_parser_matches_shared_fixture() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../fixtures/dns_txt_record.json"))
-                .expect("DNS fixture");
-        let txt_value = fixture["txt_value"].as_str().expect("txt_value");
-        let expected_hash = fixture["expected_public_key_hash"]
-            .as_str()
-            .expect("expected_public_key_hash");
-        let field_name = fixture["public_key_hash_field"]
-            .as_str()
-            .expect("public_key_hash_field");
-        let legacy_field_name = fixture["legacy_public_key_hash_field"]
-            .as_str()
-            .expect("legacy_public_key_hash_field");
+    // -- DNS record --
 
-        assert_eq!(field_name, "jacs_public_key_hash");
-        assert!(!txt_value.contains(&format!("{legacy_field_name}=")));
-        assert_eq!(
-            dns_txt_record_matches_expected_hash(txt_value, expected_hash),
-            Some(true)
+    /// The record that JACS and haiai agreed on. JACS tests the same file.
+    fn dns_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json")).unwrap()
+    }
+
+    fn text<'a>(entry: &'a serde_json::Value, field: &str) -> &'a str {
+        entry[field].as_str().unwrap_or_else(|| panic!("{field}"))
+    }
+
+    /// A resolver that gives this answer for the record name of `domain`.
+    fn resolver(domain: &str, answer: serde_json::Value) -> httpmock::MockServer {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method("GET")
+                .path("/resolve")
+                .query_param("name", format!("_v1.agent.jacs.{domain}."))
+                .query_param("type", "TXT");
+            then.status(200).json_body(answer);
+        });
+        server
+    }
+
+    fn answer(values: &[&str]) -> serde_json::Value {
+        let records = values.iter().map(|v| serde_json::json!({"data": v}));
+        serde_json::json!({"Status": 0, "Answer": records.collect::<Vec<_>>()})
+    }
+
+    /// What the reader says about `agent_id` and the key of the vector agent
+    /// with this algorithm when the domain publishes `values`.
+    async fn check_dns(values: &[&str], agent_id: &str, key_from: &str) -> DnsRecordCheck {
+        let vectors = dns_vectors();
+        let agents = vectors["valid"].as_array().unwrap();
+        let agent = agents.iter().find(|a| a["algorithm"] == key_from).unwrap();
+        let public_key_pem = text(agent, "public_key_pem");
+        let domain = text(&vectors, "domain");
+        let resolver = resolver(domain, answer(values));
+        check_agent_dns(&resolver.url("/resolve"), domain, agent_id, public_key_pem)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dns_check_agrees_with_the_shared_vectors() {
+        let vectors = dns_vectors();
+        for agent in vectors["valid"].as_array().unwrap() {
+            for form in ["txt_value", "txt_value_hex", "txt_value_with_uri"] {
+                let (id, key) = (text(agent, "agent_id"), text(agent, "algorithm"));
+                let check = check_dns(&[text(agent, form)], id, key).await;
+                assert_eq!(check, DnsRecordCheck::Verified, "{key} {form}");
+            }
+        }
+        for record in vectors["invalid"].as_array().unwrap() {
+            let values = [text(record, "txt_value")];
+            let check = check_dns(&values, text(record, "agent_id"), "pq2025").await;
+            assert!(!check.is_verified(), "{}: {check}", record["name"]);
+        }
+        for record in vectors["valid_form_but_wrong_key"].as_array().unwrap() {
+            let (id, key) = (text(record, "agent_id"), text(record, "key_from"));
+            let check = check_dns(&[text(record, "txt_value")], id, key).await;
+            assert_eq!(check, DnsRecordCheck::OtherKey, "{}", record["name"]);
+        }
+        for set in vectors["record_sets"].as_array().unwrap() {
+            let records = set["records"].as_array().unwrap();
+            let records: Vec<_> = records.iter().map(|r| r.as_str().unwrap()).collect();
+            let check = check_dns(&records, text(set, "agent_id"), text(set, "key_from")).await;
+            assert_eq!(check.is_verified(), set["matches"], "{}", set["name"]);
+        }
+        let older = &vectors["older_haiai_form"];
+        let (id, key) = (text(older, "agent_id"), text(older, "key_from"));
+        let check = check_dns(&[text(older, "txt_value")], id, key).await;
+        assert_eq!(check, DnsRecordCheck::VerifiedOlderForm);
+        let check = check_dns(&[text(older, "never_accepted_txt_value")], id, key).await;
+        assert_eq!(check, DnsRecordCheck::NoRecord);
+    }
+
+    #[tokio::test]
+    async fn another_dns_record_does_not_hide_a_good_one() {
+        let vectors = dns_vectors();
+        let good = text(&vectors["valid"][0], "txt_value");
+        let older = text(&vectors["older_haiai_form"], "txt_value");
+        let older_other_key = text(&vectors["older_haiai_form"], "never_accepted_txt_value");
+        let (id, key) = (text(&vectors["valid"][0], "agent_id"), "pq2025");
+        let other_id = text(&vectors["valid"][1], "agent_id");
+
+        let check = check_dns(&[older_other_key, good], id, key).await;
+        assert_eq!(check, DnsRecordCheck::Verified);
+        let check = check_dns(&[older_other_key, older], id, key).await;
+        assert_eq!(check, DnsRecordCheck::VerifiedOlderForm);
+        // The reader without an agent id sees past the other record too.
+        let records = [older_other_key, older].map(String::from);
+        let public_key_pem = text(&vectors["valid"][0], "public_key_pem");
+        assert!(dns_txt_records_verify_public_key(&records, public_key_pem));
+
+        // Records of another agent prove nothing about this one.
+        let check = check_dns(&[good, older], other_id, key).await;
+        assert_eq!(check, DnsRecordCheck::NoRecord);
+    }
+
+    #[tokio::test]
+    async fn long_dns_record_is_read_whole() {
+        use jacs::dns::bootstrap::{emit_plain_bind, DnsRecord};
+        let vectors = dns_vectors();
+        let agent = &vectors["valid"][0];
+        let path = "k".repeat(300);
+        let txt = format!(
+            "{}; uri=https://agent.example.com/{path}",
+            text(agent, "txt_value")
         );
+        let zone_line = emit_plain_bind(&DnsRecord {
+            owner: record_owner("agent.example.com"),
+            ttl: 3600,
+            txt: txt.clone(),
+        });
+        let (_, pieces) = zone_line.split_once(" IN TXT ").unwrap();
+        assert!(pieces.contains("\" \""), "JACS splits it: {pieces}");
+        assert_eq!(join_txt_pieces(pieces), txt);
+        // Resolvers send the joined value or the quoted pieces.
+        for data in [txt.as_str(), pieces] {
+            let check = check_dns(&[data], text(agent, "agent_id"), "pq2025").await;
+            assert_eq!(check, DnsRecordCheck::Verified);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_dns_lookup_is_not_a_missing_record() {
+        let vectors = dns_vectors();
+        let agent = &vectors["valid"][0];
+        for (status, missing) in [(3, true), (2, false)] {
+            let resolver = resolver("agent.example.com", serde_json::json!({"Status": status}));
+            let url = resolver.url("/resolve");
+            let (id, pem) = (text(agent, "agent_id"), text(agent, "public_key_pem"));
+            let check = check_agent_dns(&url, "agent.example.com", id, pem).await;
+            assert_eq!(check.ok(), missing.then_some(DnsRecordCheck::NoRecord));
+        }
     }
 
     #[test]
-    fn dns_public_key_verification_matches_normalized_jacs_hash() {
-        let pem = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAMjAxMjAxMjAxMjAxMjAxMjAxMjAxMjAxMjAxMjAxMjA=\n-----END PUBLIC KEY-----\n";
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../fixtures/dns_txt_record.json"))
-                .expect("DNS fixture");
-        let published = fixture["txt_value"]
-            .as_str()
-            .unwrap()
-            .replace("hash-abc", &hash_public_key(pem));
-        let records = vec!["unrelated=record".to_string(), published.clone()];
+    fn older_dns_record_matches_normalized_jacs_hash() {
+        let vectors = dns_vectors();
+        let pem = text(&vectors["valid"][0], "public_key_pem");
+        let published = text(&vectors["older_haiai_form"], "txt_value");
+        let records = vec!["unrelated=record".to_string(), published.to_string()];
         for candidate in [
             pem.to_string(),
             pem.replace('\n', "\r\n"),
@@ -926,6 +1155,10 @@ mod tests {
 
     impl MailAgent {
         fn registered(registry: &httpmock::MockServer, name: &str) -> Self {
+            Self::with_tier(registry, name, "free_chaotic")
+        }
+
+        fn with_tier(registry: &httpmock::MockServer, name: &str, tier: &str) -> Self {
             let (agent, info) = SimpleAgent::ephemeral(None).unwrap();
             let email = format!("{name}@example.com");
             let entry = serde_json::json!({
@@ -933,7 +1166,7 @@ mod tests {
                 "jacs_id": info.agent_id,
                 "public_key": agent.get_public_key_pem().unwrap(),
                 "algorithm": info.algorithm,
-                "reputation_tier": "free_chaotic",
+                "reputation_tier": tier,
                 "registered_at": "2026-01-01T00:00:00Z"
             });
             registry.mock(|when, then| {
@@ -970,6 +1203,33 @@ mod tests {
     fn chain_of(result: &EmailVerificationResultV2) -> Vec<(&str, bool)> {
         let entries = result.chain.iter();
         entries.map(|e| (e.signer.as_str(), e.valid)).collect()
+    }
+
+    #[tokio::test]
+    async fn email_accepts_the_dns_record_that_jacs_tells_an_owner_to_publish() {
+        let registry = httpmock::MockServer::start();
+        let alice = MailAgent::with_tier(&registry, "alice", "pro");
+        let bob = MailAgent::with_tier(&registry, "bob", "pro");
+        let published =
+            jacs::simple::advanced::get_setup_instructions(&alice.agent, "example.com", 3600)
+                .unwrap()
+                .dns_record_value;
+        let resolver = resolver("example.com", answer(&["v=spf1 -all", &published]));
+        let (url, resolver_url) = (registry.base_url(), resolver.url("/resolve"));
+
+        let email = alice.send(DRAFT, &bob);
+        let result = verify_email_with_resolver(&email, &url, &resolver_url).await;
+        assert!(result.valid, "{:?}", result.error);
+        assert_eq!(result.dns_verified, Some(true));
+
+        // Bob uses the same domain, but it has no record for him.
+        let email = bob.send(DRAFT, &alice);
+        let result = verify_email_with_resolver(&email, &url, &resolver_url).await;
+        assert!(!result.valid);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("DNS public key hash does not match registry key: there is no DNS record for this agent")
+        );
     }
 
     #[tokio::test]
