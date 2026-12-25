@@ -133,6 +133,23 @@ fn created_agent_gives_the_dns_name_and_value_apart() {
         let provider = LocalJacsProvider::from_config_path(Some(&paths.config_path()), None)
             .expect("load provider");
 
+        // The commands in the instructions are for a shell, so this must be a name.
+        for not_a_domain in [
+            "",
+            "https://agent.example.com",
+            "a.example.com; id",
+            "127.0.0.1",
+        ] {
+            let setup = JacsAgentLifecycle::get_setup_instructions(&provider, not_a_domain, 3600);
+            assert!(setup.is_err(), "{not_a_domain}");
+        }
+        let setup =
+            JacsAgentLifecycle::get_setup_instructions(&provider, "b\u{fc}cher.example", 60);
+        assert_eq!(
+            setup.expect("setup")["dns_owner"],
+            "_v1.agent.jacs.xn--bcher-kva.example."
+        );
+
         // An existing agent gives the same record, for any provider wrapper.
         let boxed: Box<dyn JacsProvider> = Box::new(provider);
         let setup = boxed.setup_instructions(domain, 3600).expect("setup");

@@ -71,11 +71,38 @@ impl Owner {
         output.unwrap()
     }
 
+    /// Without a signed card nothing is written.
+    fn refuses_card(&self, args: &[&str], reason: &str) {
+        let before = contents(&self.folder.join("public"));
+        let output = self.publish(args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(reason), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(contents(&self.folder.join("public")) == before);
+    }
+
     fn publish_json(&self, args: &[&str], exit_code: i32) -> Value {
         let output = self.publish(&[args, &["--json"]].concat());
         assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
     }
+}
+
+/// Every file below a folder, with its bytes.
+fn contents(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(contents(&path));
+        } else {
+            files.push((path.clone(), std::fs::read(&path).unwrap()));
+        }
+    }
+    files.sort();
+    files
 }
 
 fn text(output: &Output) -> String {
@@ -189,13 +216,9 @@ fn owner_publishes_and_checks_an_identity_without_the_password() {
     let report = owner.publish_json(&["--check", "--domain", "other.example.com"], 1);
     assert_eq!(part(&report, "Web identity")["status"], "failed");
 
-    // An agent with this algorithm gets the files, but no card.
+    // An agent with this algorithm cannot sign a card, and then nothing changes.
     std::fs::write(owner.folder.join("service.json"), SERVICE).unwrap();
-    let published = owner.publish_json(&["--out", "public", "--a2a", "service.json"], 1);
-    assert_eq!(published["agent_card"]["written"], false);
-    let reason = published["agent_card"]["reason"].as_str().unwrap();
-    assert!(reason.contains("pq2025"), "{reason}");
-    assert_eq!(published["files"].as_array().unwrap().len(), 4);
+    owner.refuses_card(&["--out", "public", "--a2a", "service.json"], "pq2025");
 
     // Wrong use writes nothing.
     assert_eq!(owner.publish(&[]).status.code(), Some(2));
@@ -212,13 +235,8 @@ fn only_an_agent_card_needs_the_password() {
     std::fs::write(owner.folder.join("service.json"), SERVICE).unwrap();
     let args = ["--out", "public", "--a2a", "service.json"];
 
-    let published = owner.publish_json(&args, 1);
-    let reason = published["agent_card"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("JACS_PRIVATE_KEY_PASSWORD is not set"),
-        "{reason}"
-    );
-    assert_eq!(published["files"].as_array().unwrap().len(), 4);
+    owner.refuses_card(&args, "JACS_PRIVATE_KEY_PASSWORD is not set");
+    assert!(!owner.folder.join("public").exists());
 
     let output = owner
         .command(&[&["publish"], &args[..]].concat())
@@ -232,10 +250,26 @@ fn only_an_agent_card_needs_the_password() {
         "{shown}"
     );
 
-    let value = published["dns_record"]["value"].as_str().unwrap();
+    let printed = shown.lines().find_map(|line| line.split_once("Value: "));
+    let value = printed.expect("the DNS record").1;
     owner.records.lock().unwrap().push(value.to_string());
     let report = owner.publish_json(&["--check"], 0);
     assert_eq!(part(&report, "A2A Agent Card")["status"], "ok", "{report}");
+
+    // No password now: the files stay as they are, each with the others.
+    owner.refuses_card(&args, "JACS_PRIVATE_KEY_PASSWORD is not set");
+
+    // The storage flag names the storage of the agent, as in other commands.
+    // `remote` holds documents only, never the agent.
+    for (storage, configured) in [("fs", "memory"), ("remote", "fs")] {
+        let output = owner
+            .command(&[&["--storage", storage, "publish"], &args[..]].concat())
+            .env("JACS_DEFAULT_STORAGE", configured)
+            .env("JACS_PRIVATE_KEY_PASSWORD", common::NEW_AGENT_PASSWORD)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{storage}: {output:?}");
+    }
 
     // Without --a2a the signed card stays, and the check still passes.
     owner.publish_json(&["--out", "public"], 0);

@@ -8,7 +8,7 @@
 //! neither publishing without a card nor checking needs the key password.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,7 +28,7 @@ use crate::client::same_origin_redirect_policy;
 use crate::dns::{cause_of, domain_name, DnsResolver, TxtAnswer};
 use crate::email::{check_agent_records, txt_field, DnsRecordCheck};
 use crate::error::{HaiError, Result};
-use crate::jacs_local::load_public_agent;
+use crate::jacs_local::{load_public_agent, real_path};
 use crate::key_format::{canonical_public_key, extract_public_key_bytes, normalize_public_key_pem};
 use crate::public_address::{NotPublic, PublicOnly};
 
@@ -56,6 +56,9 @@ const MAX_REDIRECTS: usize = 2;
 /// Largest Agent Card or key set that the check reads. A card grows with the
 /// number of skills.
 const MAX_CARD_BYTES: usize = 1024 * 1024;
+
+/// Largest file in the output folder that is read to see whose it is.
+const MAX_EXISTING_BYTES: u64 = 16 * 1024 * 1024;
 
 /// What to do about a card, or a document beside it, that is not right.
 const PUBLISH_CARD_AGAIN: &str =
@@ -206,12 +209,16 @@ struct Servers {
 impl PublicIdentity {
     /// Load the agent that a JACS configuration names, without its private key.
     ///
-    /// `config_path` is resolved as in
+    /// `config_path` and `storage_label` are those of
     /// [`LocalJacsProvider::from_config_path`](crate::LocalJacsProvider::from_config_path).
     /// `domain` defaults to the domain that the agent was created for. JACS
     /// checks that it is a bare DNS name.
-    pub fn load(config_path: Option<&Path>, domain: Option<&str>) -> Result<Self> {
-        let (mut agent, private_paths) = load_public_agent(config_path, None)?;
+    pub fn load(
+        config_path: Option<&Path>,
+        storage_label: Option<&str>,
+        domain: Option<&str>,
+    ) -> Result<Self> {
+        let (mut agent, private_paths) = load_public_agent(config_path, storage_label, None)?;
         let mut public = PublicAgentProjection::from_agent(&agent).map_err(provider_error)?;
         let configured_domain = public.domain.as_deref().map(|domain| {
             let bare = domain.strip_prefix("https://").unwrap_or(domain);
@@ -226,7 +233,7 @@ impl PublicIdentity {
         let domain = domain_name(domain)?;
         if configured_domain.as_ref() != Some(&domain) {
             // JACS writes the domain of the agent into its description.
-            (agent, _) = load_public_agent(config_path, Some(&domain))?;
+            (agent, _) = load_public_agent(config_path, storage_label, Some(&domain))?;
             public = PublicAgentProjection::from_agent(&agent).map_err(provider_error)?;
         }
         Ok(Self {
@@ -765,31 +772,19 @@ impl PublicIdentity {
     /// the data or the configuration of the agent, because the owner uploads it,
     /// and it must not lie in one of their folders.
     fn output_root(&self, out: &Path) -> Result<PathBuf> {
-        let refuse = |message: String| {
-            Err(HaiError::Validation {
-                field: "out".into(),
-                message,
-            })
+        let refuse = |message: String| HaiError::Validation {
+            field: "out".into(),
+            message,
         };
-        let mut existing = std::path::absolute(out).map_err(provider_error)?;
-        let mut missing = Vec::new();
-        while !existing.exists() {
-            let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
-                return refuse(format!("{} is not a usable folder", out.display()));
-            };
-            missing.push(name.to_owned());
-            existing = parent.to_path_buf();
-        }
-        let mut root = existing.canonicalize().map_err(provider_error)?;
-        root.extend(missing.iter().rev());
+        let root = real_path(out).map_err(|error| refuse(error.to_string()))?;
         for private in &self.private_paths {
             if root.starts_with(private) || private.starts_with(&root) {
-                return refuse(format!(
+                return Err(refuse(format!(
                     "{} and {} must not contain each other, because you upload the first and the \
                      second is private. Choose a separate folder, such as ./public",
                     root.display(),
                     private.display()
-                ));
+                )));
             }
         }
         Ok(root)
@@ -1104,6 +1099,20 @@ fn write_documents(root: &Path, documents: &[(String, Value)], agent_id: &str) -
     Ok(())
 }
 
+/// A document that is already in the folder. Anything but a file of a usual size
+/// is none, and is not read: a pipe would wait for ever.
+fn read_document(file: &Path) -> Option<Value> {
+    let regular = |metadata: fs::Metadata| {
+        (metadata.is_file() && metadata.len() <= MAX_EXISTING_BYTES).then_some(())
+    };
+    regular(fs::symlink_metadata(file).ok()?)?;
+    let mut text = Vec::new();
+    let file = fs::File::open(file).ok()?;
+    regular(file.metadata().ok()?)?;
+    file.take(MAX_EXISTING_BYTES).read_to_end(&mut text).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
 /// The place of a document under `root`, if this agent may write there.
 fn inspect_target(root: &Path, path: &str, document: &Value, agent_id: &str) -> Result<PathBuf> {
     let refuse = |target: &Path, reason: &str| {
@@ -1131,10 +1140,7 @@ fn inspect_target(root: &Path, path: &str, document: &Value, agent_id: &str) -> 
         }
     }
     if target.exists() {
-        let read = |file: &Path| {
-            let text = fs::read(file).unwrap_or_default();
-            serde_json::from_slice(&text).unwrap_or(Value::Null)
-        };
+        let read = |file: &Path| read_document(file).unwrap_or(Value::Null);
         let existing = read(&target);
         let own = is_own_file(path, &existing, agent_id)
             && match path {
@@ -1208,10 +1214,10 @@ mod tests {
             std::env::remove_var("JACS_PRIVATE_KEY_PASSWORD");
             let config = root.join("jacs.config.json");
             if domain.is_none() {
-                assert!(PublicIdentity::load(Some(&config), None).is_err());
+                assert!(PublicIdentity::load(Some(&config), None, None).is_err());
             }
             let missing = domain.is_none().then_some(DOMAIN);
-            let identity = PublicIdentity::load(Some(&config), missing);
+            let identity = PublicIdentity::load(Some(&config), None, missing);
             if let Some(password) = password {
                 std::env::set_var("JACS_PRIVATE_KEY_PASSWORD", password);
             }
@@ -1237,7 +1243,11 @@ mod tests {
 
         fn at(&self, domain: &str) -> Result<PublicIdentity> {
             let _guard = crate::test_support::env_lock();
-            PublicIdentity::load(Some(&self.root.join("jacs.config.json")), Some(domain))
+            PublicIdentity::load(
+                Some(&self.root.join("jacs.config.json")),
+                None,
+                Some(domain),
+            )
         }
 
         fn site(&self, with_card: bool) -> Site {
@@ -2054,7 +2064,7 @@ mod tests {
         // No folder can be reached through a missing one, which is another reason.
         let through_missing = root.join("public/../keys");
         let error = agent.identity.publish(&through_missing, None).unwrap_err();
-        assert!(error.to_string().contains("not a usable folder"), "{error}");
+        assert!(error.to_string().contains("not a usable path"), "{error}");
         fs::create_dir(root.join("public")).unwrap();
         refused(root.join("public/../keys"));
         refused(root.join("public/../keys/new"));
@@ -2073,6 +2083,35 @@ mod tests {
             assert!(error.to_string().contains("symbolic link"), "{error}");
             assert!(!root.join("keys/jacs-pubkey.json").exists());
             assert!(!out.join("agent").exists());
+        }
+    }
+
+    #[test]
+    fn existing_files_are_read_with_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let own = json!({"agentId": "agent-1"}).to_string();
+        let target = root.join(KEY_DOCUMENT_PATH.trim_start_matches('/'));
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let inspect = {
+            let root = root.clone();
+            move || inspect_target(&root, KEY_DOCUMENT_PATH, &json!({}), "agent-1")
+        };
+        fs::write(&target, &own).unwrap();
+        assert_eq!(inspect().unwrap(), target);
+        let padding = " ".repeat(MAX_EXISTING_BYTES as usize);
+        fs::write(&target, own + &padding).unwrap();
+        let error = inspect().unwrap_err().to_string();
+        assert!(error.contains("Nothing was written"), "{error}");
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&target).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&target).status();
+            assert!(made.unwrap().success());
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(inspect().is_err()));
+            assert_eq!(result.recv_timeout(Duration::from_secs(30)), Ok(true));
         }
     }
 

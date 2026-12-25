@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jacs::agent::boilerplate::BoilerPlate;
 use jacs::agent::document::DocumentTraits;
 use jacs::crypt::KeyManager;
-use jacs::dns::bootstrap::validate_agent_domain;
 use jacs::document::{service_from_agent, DocumentService};
 use jacs::inline;
 use jacs::simple::{self, CreateAgentParams, SimpleAgent};
@@ -988,11 +987,15 @@ fn read_jacs_config(config_path: &Path, apply_env_overrides: bool) -> Result<jac
 /// returns the configuration file and the key and data folders.
 pub(crate) fn load_public_agent(
     config_path: Option<&Path>,
+    storage_label: Option<&str>,
     domain: Option<&str>,
 ) -> Result<(jacs::agent::Agent, Vec<PathBuf>)> {
     let _config_env_lock = lock_jacs_config_env();
     let config_path = resolve_jacs_config_path(config_path);
     let mut config = read_jacs_config(&config_path, true)?;
+    if let Some(label) = storage_label {
+        config.merge(default_storage_override(&resolve_storage_label(label)?));
+    }
     if let Some(domain) = domain {
         let nothing =
             jacs::config::Config::new(None, None, None, None, None, None, None, None, None);
@@ -1011,12 +1014,13 @@ pub(crate) fn load_public_agent(
     }
     let folder = |configured: &Option<String>, default: &str| {
         let folder = configured.as_deref().unwrap_or(default);
-        PathBuf::from(canonicalize_config_dir(&config_path, folder))
+        real_path(&resolve_config_relative_path(&config_path, folder))
     };
     let private_paths = vec![
-        folder(config.jacs_key_directory(), "./jacs_keys"),
-        folder(config.jacs_data_directory(), "./jacs_data"),
-        std::fs::canonicalize(&config_path).unwrap_or_else(|_| config_path.clone()),
+        folder(config.jacs_key_directory(), "./jacs_keys")?,
+        // The SQLite database lies in the data folder too.
+        folder(config.jacs_data_directory(), "./jacs_data")?,
+        real_path(&config_path)?,
     ];
     let agent = jacs::agent::Agent::from_config_public_only(config).map_err(|e| {
         HaiError::Provider(format!(
@@ -1025,6 +1029,26 @@ pub(crate) fn load_public_agent(
         ))
     })?;
     Ok((agent, private_paths))
+}
+
+/// The absolute path of a file or folder that need not exist yet, with links
+/// followed as far as the path exists. Two such paths can be compared.
+pub(crate) fn real_path(path: &Path) -> Result<PathBuf> {
+    let unusable = |reason: &dyn std::fmt::Display| {
+        HaiError::Message(format!("{} is not a usable path: {reason}", path.display()))
+    };
+    let mut existing = std::path::absolute(path).map_err(|e| unusable(&e))?;
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+            return Err(unusable(&"it leads through a folder that does not exist"));
+        };
+        missing.push(name.to_owned());
+        existing = parent.to_path_buf();
+    }
+    let mut real = existing.canonicalize().map_err(|e| unusable(&e))?;
+    real.extend(missing.iter().rev());
+    Ok(real)
 }
 
 fn canonicalize_config_dirs(config: &mut jacs::config::Config, config_path: &Path) -> Result<()> {
@@ -1357,7 +1381,6 @@ impl JacsProvider for LocalJacsProvider {
     }
 
     fn setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
-        validate_agent_domain(domain).map_err(|e| HaiError::Provider(e.to_string()))?;
         self.get_setup_instructions(domain, ttl)
     }
 
@@ -1503,6 +1526,8 @@ impl JacsAgentLifecycle for LocalJacsProvider {
     }
 
     fn get_setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        // The instructions hold commands with this name, for a shell.
+        let domain = &crate::dns::domain_name(domain)?;
         let simple = self.load_simple_agent()?;
         let instructions = simple::advanced::get_setup_instructions(&simple, domain, ttl)
             .map_err(|e| HaiError::Provider(format!("get_setup_instructions failed: {e}")))?;
@@ -3082,6 +3107,28 @@ fn resolve_jacs_config_path(config_path: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_paths_can_be_compared() {
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let missing = "no-such-folder/keys";
+        assert_eq!(real_path(Path::new(missing)).unwrap(), here.join(missing));
+        assert_eq!(
+            real_path(Path::new("src/../src")).unwrap(),
+            here.join("src")
+        );
+        assert!(real_path(Path::new("no-such-folder/../keys")).is_err());
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("private")).unwrap();
+            std::os::unix::fs::symlink(root.join("private"), root.join("link")).unwrap();
+            let real = real_path(&root.join("link/new/keys")).unwrap();
+            assert_eq!(real, root.join("private/new/keys"));
+        }
+    }
     use crate::jacs::JacsMediaProvider;
 
     #[test]

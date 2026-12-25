@@ -1756,16 +1756,22 @@ async fn main() -> anyhow::Result<()> {
             json,
         } => {
             let domain = domain.as_deref();
+            // The agent is always local. `remote` is a place for documents only.
+            let storage = effective_storage.as_deref();
+            let storage = storage.filter(|label| *label != "remote");
             let exit_code = match out {
                 Some(out) if !check => {
                     let unlock = || ensure_agent_password(cli.quiet, cli.password_file.as_deref());
-                    publish_cmd::handle_publish(domain, &out, a2a, provider, json, unlock)?
+                    publish_cmd::handle_publish(
+                        storage, domain, &out, a2a, provider, json, unlock,
+                    )?;
+                    0
                 }
                 _ => {
                     let mut options = haiai::publish::CheckOptions::default();
                     options.dns_resolver = dns_resolver;
                     options.allow_private_addresses = allow_private_addresses;
-                    publish_cmd::handle_check(domain, &options, json).await?
+                    publish_cmd::handle_check(storage, domain, &options, json).await?
                 }
             };
             if exit_code != 0 {

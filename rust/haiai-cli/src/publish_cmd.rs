@@ -32,39 +32,35 @@ impl DnsProvider {
     }
 }
 
-/// Write the files and print the DNS record. Returns the exit code: 1 if a card
-/// was requested and not written.
+/// Write the files and print the DNS record. If a card is requested and cannot
+/// be signed, nothing is written: new files beside an old card would not match.
 pub fn handle_publish(
+    storage: Option<&str>,
     domain: Option<&str>,
     out: &Path,
     a2a: Option<PathBuf>,
     provider: Option<DnsProvider>,
     json_out: bool,
     unlock: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<i32> {
-    let identity = PublicIdentity::load(None, domain)?;
-    let card = a2a.as_ref().map(|file| {
+) -> anyhow::Result<()> {
+    let identity = PublicIdentity::load(None, storage, domain)?;
+    let sign_card = |file: PathBuf| {
         if let Some(reason) = identity.card_refusal() {
             anyhow::bail!(reason);
         }
-        let service = std::fs::read_to_string(file)
+        let service = std::fs::read_to_string(&file)
             .with_context(|| format!("cannot read {}", file.display()))?;
         unlock()?;
-        let provider = LocalJacsProvider::from_config_path(None, None)
+        let provider = LocalJacsProvider::from_config_path(None, storage)
             .context("failed to load the agent for signing")?;
         Ok(provider.a2a_documents(&service)?)
-    });
-    let (documents, card_error) = match card {
-        Some(Ok(documents)) => (Some(documents), None),
-        Some(Err(error)) => (None, Some(format!("{error:#}"))),
-        None => (None, None),
     };
+    let documents = a2a.map(sign_card).transpose().context(
+        "The Agent Card was not signed, so nothing was written. Without --a2a the other files \
+         are written",
+    )?;
 
-    let mut publication = identity.publish(out, documents)?;
-    let exit_code = i32::from(card_error.is_some());
-    if card_error.is_some() {
-        publication.agent_card.reason = card_error;
-    }
+    let publication = identity.publish(out, documents)?;
     let command = provider.and_then(|provider| {
         let commands = &publication.provider_commands;
         commands.get(provider.key()).map(|text| (provider, text))
@@ -76,10 +72,10 @@ pub fn handle_publish(
             result["provider_command"] = json!(command);
         }
         println!("{}", serde_json::to_string_pretty(&result)?);
-        return Ok(exit_code);
+    } else {
+        print_publication(&publication, command);
     }
-    print_publication(&publication, command);
-    Ok(exit_code)
+    Ok(())
 }
 
 fn print_publication(publication: &Publication, command: Option<(DnsProvider, &String)>) {
@@ -124,11 +120,12 @@ fn print_publication(publication: &Publication, command: Option<(DnsProvider, &S
 
 /// Check what the domain serves. Returns the exit code: 0 only if all is ok.
 pub async fn handle_check(
+    storage: Option<&str>,
     domain: Option<&str>,
     options: &CheckOptions,
     json_out: bool,
 ) -> anyhow::Result<i32> {
-    let identity = PublicIdentity::load(None, domain)?;
+    let identity = PublicIdentity::load(None, storage, domain)?;
     let report = match test_server_port()? {
         Some(port) => identity.check_with_local_server(port).await?,
         None => identity.check(options).await?,

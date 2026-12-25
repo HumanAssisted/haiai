@@ -197,7 +197,8 @@ not need a HAI account.
    }
    ```
    This adds a signed A2A 1.0 Agent Card. It asks for the key password, and it
-   works with `pq2025` keys, the default. The other steps need no password. Upload
+   works with `pq2025` keys, the default. If the card cannot be signed, no file
+   changes. The other steps need no password. Upload
    the folder again; `--check` then also tests the card and the two JACS documents
    beside it.
 
