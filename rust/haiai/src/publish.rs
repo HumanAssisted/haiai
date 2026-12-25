@@ -461,7 +461,8 @@ impl PublicIdentity {
                 };
                 Problem::failed(
                     format!("cannot be looked up: {}", shown(&reason)),
-                    "Check your connection and try again",
+                    "Check your connection. If it works, check the name servers and the DNSSEC \
+                     setup of the domain. Then try again",
                 )
             })?
             .records;
@@ -484,8 +485,17 @@ impl PublicIdentity {
                 ))
             }
             DnsRecordCheck::NoRecord => {
-                let mut others = records.iter();
-                return Err(match others.find_map(|r| txt_field(r, "jacs_agent_id=")) {
+                let named = records.iter();
+                let named: Vec<_> = named
+                    .filter_map(|record| txt_field(record, "jacs_agent_id="))
+                    .collect();
+                if named.contains(&agent_id.as_str()) {
+                    return Err(Problem::failed(
+                        "a record names this agent, but not with the value that JACS writes",
+                        replace("Remove that record"),
+                    ));
+                }
+                return Err(match named.first() {
                     Some(other) => Problem::failed(
                         format!("there is only a record for another agent, {}", shown(other)),
                         &add,
@@ -1387,6 +1397,8 @@ mod tests {
                 &agent.identity.public.public_key
             ))
         );
+        let zone_line = format!("{} 3600 IN TXT \"{own_record}\"", agent.created.dns_owner);
+        let older_other_key = format!("v=hai.ai; jacs_agent_id={id}; jacs_public_key_hash=00");
         let (did, description) = (
             agent.own_path("did.json"),
             agent.own_path("description.json"),
@@ -1436,6 +1448,18 @@ mod tests {
                 "DNS record",
                 Failed,
                 "older haiai form",
+            ),
+            (
+                site.with_records(&[other_record, &zone_line]),
+                "DNS record",
+                Failed,
+                "a record names this agent, but",
+            ),
+            (
+                site.with_records(&[&older_other_key]),
+                "DNS record",
+                Failed,
+                "a record names this agent, but",
             ),
             (
                 site.with_records(&[&broken_record]),
