@@ -321,9 +321,20 @@ async fn verify_email_with_resolver(
         }
     }
 
+    // The first sender forwarded nothing. If the last entry did, its signed link
+    // names a document that is missing or cannot be read, and that parent has no
+    // entry of its own.
+    let chain_complete = chain.last().is_some_and(|entry| !entry.forwarded);
+    if !chain_complete {
+        tracing::warn!(
+            parents = parents.len(),
+            "The signature document of a forwarded email's parent is missing or unreadable"
+        );
+    }
+
     // Recompute overall validity: fields must pass AND all chain entries valid
     let fields_valid = !field_results.iter().any(|r| r.status == FieldStatus::Fail);
-    let chain_valid = chain.iter().all(|entry| entry.valid);
+    let chain_valid = chain_complete && chain.iter().all(|entry| entry.valid);
     let valid = fields_valid && chain_valid;
 
     EmailVerificationResultV2 {
@@ -1397,6 +1408,37 @@ mod tests {
             );
             assert_eq!(result.valid, valid);
         }
+    }
+
+    /// A forwarded email vouches for its parents, so each of them must be there.
+    #[tokio::test]
+    async fn forward_without_a_readable_parent_is_not_valid() {
+        let registry = httpmock::MockServer::start();
+        let alice = MailAgent::registered(&registry, "alice");
+        let bob = MailAgent::registered(&registry, "bob");
+        let carol = MailAgent::registered(&registry, "carol");
+        let signed = get_jacs_attachment(&alice.send(DRAFT, &bob)).unwrap();
+        let mail = add_jacs_attachment(DRAFT, &signed).unwrap();
+        let forward = get_jacs_attachment(&bob.send(&mail, &carol)).unwrap();
+
+        // Bob's document names Alice's, which Carol does not pass on.
+        let mail = add_jacs_attachment(DRAFT, &forward).unwrap();
+        let result = verify_email(&carol.send(&mail, &alice), &registry.base_url()).await;
+        assert_eq!(result.error, None);
+        assert_eq!(
+            chain_of(&result),
+            [("carol@example.com", true), ("bob@example.com", true)]
+        );
+        assert!(!result.valid);
+
+        // JACS does not read a document that names a field twice.
+        let twice = String::from_utf8(signed).unwrap();
+        let twice = twice.replacen('{', r#"{"jacsType": "message", "#, 1);
+        let mail = add_jacs_attachment(DRAFT, twice.as_bytes()).unwrap();
+        let result = verify_email(&bob.send(&mail, &carol), &registry.base_url()).await;
+        assert_eq!(result.error, None);
+        assert_eq!(chain_of(&result), [("bob@example.com", true)]);
+        assert!(!result.valid);
     }
 
     #[tokio::test]

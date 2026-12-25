@@ -24,6 +24,7 @@
 ### Check forwarded email against the signed link — 2026-12-24
 
 - `verify_email` checks each parent of a forwarded email in the attachment that the signed link (`parent_signature_hash`) names. Another attachment by the same signer no longer counts, and the reported signer comes from the checked attachment. Genuine forwards keep verifying, also when they carry other signed documents by the same agent.
+- A forwarded email is `valid` only if the signature document of every parent is attached and readable. Before, the chain simply ended at a missing one. JACS keeps all of them when it signs a forward.
 - Registry and DNS requests of the check end after 30 seconds, like the other SDK requests. A DNS answer of more than 256 KiB is refused. An email with more than 100 forwarded parents is refused with an error. A parent that does not verify is logged as a warning with the reason.
 - All parents of one email together have two minutes. Parents that are left then are not verified, and the log says why.
 
