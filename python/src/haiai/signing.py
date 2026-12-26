@@ -70,10 +70,9 @@ def canonicalize_json(obj: dict) -> str:
 
     if not is_loaded():
         raise HaiError(
-            "canonicalize_json requires a loaded JACS agent. "
-            "Call haiai.config.load() first.",
+            "canonicalize_json requires a loaded JACS agent",
             code="JACS_NOT_LOADED",
-            action="Load a JACS agent via haiai.config.load() before calling canonicalize_json()",
+            action="Run 'haiai init' or set JACS_CONFIG_PATH environment variable",
         )
 
     json_str = json.dumps(obj, sort_keys=True, separators=(",", ":"))
