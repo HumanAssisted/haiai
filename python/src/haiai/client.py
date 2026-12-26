@@ -2997,6 +2997,19 @@ def verify_agent(
     if sig_b64 and pub_key_pem:
         try:
             import copy
+            import inspect
+
+            def _call_verify(data: str, sig: str, key: str, alg: str) -> bool:
+                try:
+                    params = inspect.signature(_verify_string).parameters
+                    accepts_alg = "algorithm" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_alg = True
+                if accepts_alg:
+                    return bool(_verify_string(data, sig, key, algorithm=alg))
+                return bool(_verify_string(data, sig, key))
 
             if sig_version == "jacs-signature-v2":
                 # Native JACS v2 documents sign selected fields + v2 metadata, not
@@ -3027,9 +3040,7 @@ def verify_agent(
                     else:
                         del signing_doc["jacsSignature"]
                     canonical = canonicalize_json(signing_doc)
-                    jacs_valid = _verify_string(
-                        canonical, sig_b64, pub_key_pem, algorithm=sig_alg
-                    )
+                    jacs_valid = _call_verify(canonical, sig_b64, pub_key_pem, sig_alg)
             else:
                 signing_doc = copy.deepcopy(doc)
                 if isinstance(signing_doc.get("jacsSignature"), dict):
@@ -3037,9 +3048,7 @@ def verify_agent(
                 else:
                     del signing_doc["jacsSignature"]
                 canonical = canonicalize_json(signing_doc)
-                jacs_valid = _verify_string(
-                    canonical, sig_b64, pub_key_pem, algorithm=sig_alg
-                )
+                jacs_valid = _call_verify(canonical, sig_b64, pub_key_pem, sig_alg)
             if not jacs_valid:
                 errors.append("JACS signature invalid")
         except Exception as exc:

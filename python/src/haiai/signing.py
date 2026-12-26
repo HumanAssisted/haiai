@@ -68,12 +68,18 @@ def canonicalize_json(obj: dict) -> str:
     from haiai.config import is_loaded, get_agent
     from haiai.errors import HaiError
 
-    json_str = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    if not is_loaded():
+        raise HaiError(
+            "JACS agent must be loaded for canonicalize_json. "
+            "Call haiai.config.load() first.",
+            code="JACS_NOT_LOADED",
+            action="Load a JACS agent via haiai.config.load() before calling canonicalize_json()",
+        )
 
-    if is_loaded():
-        agent = get_agent()
-        if hasattr(agent, "canonicalize_json"):
-            return agent.canonicalize_json(json_str)
+    json_str = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    agent = get_agent()
+    if hasattr(agent, "canonicalize_json"):
+        return agent.canonicalize_json(json_str)
 
     # Stateless JACS canonicalization: RFC 8785 needs no keys, and JacsAgent()
     # exposes canonicalize_json without requiring a loaded agent. This is a
