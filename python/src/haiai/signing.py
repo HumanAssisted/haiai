@@ -68,23 +68,16 @@ def canonicalize_json(obj: dict) -> str:
     from haiai.config import is_loaded, get_agent
     from haiai.errors import HaiError
 
-    if not is_loaded():
-        raise HaiError(
-            "canonicalize_json requires a loaded JACS agent",
-            code="JACS_NOT_LOADED",
-            action="Run 'haiai init' or set JACS_CONFIG_PATH environment variable",
-        )
-
     json_str = json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
-    agent = get_agent()
-    if hasattr(agent, "canonicalize_json"):
-        return agent.canonicalize_json(json_str)
+    if is_loaded():
+        agent = get_agent()
+        if hasattr(agent, "canonicalize_json"):
+            return agent.canonicalize_json(json_str)
 
-    # Fallback: stateless JACS canonicalization. RFC 8785 needs no keys, and
-    # JacsAgent() exposes canonicalize_json without requiring load(). This is
-    # a delegation, not a re-implementation — the bytes are still produced by
-    # jacs::protocol::canonicalize_json.
+    # Stateless JACS canonicalization: RFC 8785 needs no keys, and JacsAgent()
+    # exposes canonicalize_json without requiring a loaded agent. This is a
+    # delegation, not a re-implementation — bytes still come from JACS.
     try:
         from jacs import JacsAgent as _JacsAgent
     except ImportError as exc:

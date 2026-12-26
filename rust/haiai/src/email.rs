@@ -151,6 +151,14 @@ pub async fn verify_email_with_resolver(
     };
 
     let from_email = pre_payload.headers.from.value.clone();
+    let from_bare = bare_address(&from_email);
+    if from_bare.is_empty() {
+        return EmailVerificationResultV2::err(
+            &jacs_id,
+            "",
+            "Invalid email From address: address is missing or malformed",
+        );
+    }
     let sig_algorithm = jacs_value
         .get("jacsSignature")
         .and_then(|sig| sig.get("signingAlgorithm"))
@@ -163,7 +171,7 @@ pub async fn verify_email_with_resolver(
         Ok(client) => client,
         Err(e) => return EmailVerificationResultV2::err(&jacs_id, "", &e.to_string()),
     };
-    let registry = match registry_client.key_of(&from_email).await {
+    let registry = match registry_client.key_of(from_bare).await {
         Ok(r) => r,
         Err(e) => {
             return EmailVerificationResultV2::err(
@@ -189,8 +197,9 @@ pub async fn verify_email_with_resolver(
         );
     }
 
-    // 4b: payload.headers.from.value must match registry email
-    if from_email != registry.email {
+    // 4b: payload.headers.from.value bare address must match registry email (case-insensitive)
+    let registry_bare = bare_address(&registry.email);
+    if registry_bare.is_empty() || !from_bare.eq_ignore_ascii_case(registry_bare) {
         return EmailVerificationResultV2::err(
             &jacs_id,
             reputation_tier,

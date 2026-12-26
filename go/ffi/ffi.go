@@ -1087,6 +1087,15 @@ func (c *Client) VerifyAgentDnsRecord(domain, agentID, publicKeyPEM string) (jso
 	if err := c.checkClosed(); err != nil {
 		return nil, err
 	}
+	if strings.ContainsRune(domain, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "domain must not contain NUL bytes"}
+	}
+	if strings.ContainsRune(agentID, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "agentID must not contain NUL bytes"}
+	}
+	if strings.ContainsRune(publicKeyPEM, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "publicKeyPEM must not contain NUL bytes"}
+	}
 	csDomain := cString(domain)
 	defer C.free(unsafe.Pointer(csDomain))
 	csAgentID := cString(agentID)

@@ -1069,7 +1069,20 @@ fn write_documents(root: &Path, documents: &[(String, Value)], agent_id: &str) -
     let mut targets = Vec::with_capacity(documents.len());
     for (path, document) in documents {
         let target = inspect_target(root, path, document, agent_id)?;
-        targets.push((target, serde_json::to_string_pretty(document)? + "\n"));
+        let serialized = serde_json::to_string_pretty(document)? + "\n";
+        let max_bytes = match path.as_str() {
+            CARD_PATH | JWKS_PATH | DESCRIPTOR_PATH | EXTENSION_PATH => MAX_CARD_BYTES,
+            _ => MAX_DOCUMENT_BYTES,
+        };
+        if serialized.len() > max_bytes {
+            return Err(HaiError::Message(format!(
+                "{} is {} bytes, which exceeds the {}-byte limit that `haiai publish --check` accepts. Nothing was written",
+                target.display(),
+                serialized.len(),
+                max_bytes
+            )));
+        }
+        targets.push((target, serialized));
     }
     let failed = |target: &Path, error: std::io::Error| {
         HaiError::Message(format!("cannot write {}: {error}", target.display()))
@@ -1111,17 +1124,47 @@ fn write_documents(root: &Path, documents: &[(String, Value)], agent_id: &str) -
         Vec::with_capacity(written.len());
     for (file, target, backup) in written {
         if let Err(error) = file.persist(&target) {
+            let mut rollback_issues = Vec::new();
             for (prev_target, prev_backup) in committed.into_iter().rev() {
                 match prev_backup {
                     Some(backup_file) => {
-                        let _ = backup_file.persist(&prev_target);
+                        if let Err(restore_err) = backup_file.persist(&prev_target) {
+                            let kept = restore_err.file.keep();
+                            let recovery_note = match kept {
+                                Ok((_, path)) => {
+                                    format!(" (recovery copy kept at {})", path.display())
+                                }
+                                Err(keep_err) => format!(
+                                    " (could not preserve recovery copy: {})",
+                                    keep_err.error
+                                ),
+                            };
+                            rollback_issues.push(format!(
+                                "failed to restore {}: {}{recovery_note}",
+                                prev_target.display(),
+                                restore_err.error
+                            ));
+                        }
                     }
                     None => {
-                        let _ = fs::remove_file(&prev_target);
+                        if let Err(remove_err) = fs::remove_file(&prev_target) {
+                            rollback_issues.push(format!(
+                                "failed to remove newly written {}: {remove_err}",
+                                prev_target.display()
+                            ));
+                        }
                     }
                 }
             }
-            return Err(failed(&target, error.error));
+            if rollback_issues.is_empty() {
+                return Err(failed(&target, error.error));
+            }
+            return Err(HaiError::Message(format!(
+                "cannot write {}: {}; rollback was incomplete: {}",
+                target.display(),
+                error.error,
+                rollback_issues.join("; ")
+            )));
         }
         committed.push((target, backup));
     }

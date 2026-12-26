@@ -182,12 +182,17 @@ pub fn record_for_document(agent_json: &str, domain: &str, ttl: u32) -> Result<S
         let signed_with = signature
             .get("publicKeyHash")
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|hash| !hash.is_empty())
             .ok_or_else(|| refuse("jacsSignature.publicKeyHash is missing or not a string"))?;
-        let matches_legacy = signed_with.eq_ignore_ascii_case(&hash_public_key(&key));
-        let matches_raw = signed_with.eq_ignore_ascii_case(&hash_bytes(&key));
-        if !matches_legacy && !matches_raw {
+        let is_v2 = signature
+            .get("signatureContentVersion")
+            .and_then(Value::as_str)
+            == Some("jacs-signature-v2");
+        // Match JACS key_resolution.rs: legacy normalized hash is always accepted;
+        // raw-key SHA-256 is accepted only on v2 envelopes (exact match).
+        let matches_legacy = signed_with == hash_public_key(&key);
+        let matches_v2_raw = is_v2 && signed_with == hash_bytes(&key);
+        if !matches_legacy && !matches_v2_raw {
             return Err(refuse(
                 "jacsPublicKey is not the key that signed the document",
             ));
@@ -650,10 +655,24 @@ mod tests {
             "jacsId": valid["agent_id"],
             "jacsPublicKey": pem,
             "jacsSignature": {
+                "signatureContentVersion": "jacs-signature-v2",
                 "publicKeyHash": hash_bytes(&raw),
             }
         });
         assert!(record_for_document(&v2_doc.to_string(), "agent.example.com", 3600).is_ok());
+
+        // Without signatureContentVersion == "jacs-signature-v2", raw hash is rejected
+        // (matching JACS key_resolution.rs).
+        let v1_raw_hash_doc = serde_json::json!({
+            "jacsId": valid["agent_id"],
+            "jacsPublicKey": pem,
+            "jacsSignature": {
+                "publicKeyHash": hash_bytes(&raw),
+            }
+        });
+        assert!(
+            record_for_document(&v1_raw_hash_doc.to_string(), "agent.example.com", 3600).is_err()
+        );
 
         let missing_hash_doc = serde_json::json!({
             "jacsId": valid["agent_id"],

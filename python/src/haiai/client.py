@@ -2983,22 +2983,63 @@ def verify_agent(
 
     if isinstance(jacs_sig, dict):
         sig_b64 = jacs_sig.get("signature", "")
+        sig_alg = jacs_sig.get("signingAlgorithm") or "pq2025"
+        sig_version = jacs_sig.get("signatureContentVersion")
     elif isinstance(jacs_sig, str):
         sig_b64 = jacs_sig
+        sig_alg = "pq2025"
+        sig_version = None
     else:
         sig_b64 = ""
+        sig_alg = "pq2025"
+        sig_version = None
 
     if sig_b64 and pub_key_pem:
         try:
             import copy
 
-            signing_doc = copy.deepcopy(doc)
-            if isinstance(signing_doc.get("jacsSignature"), dict):
-                signing_doc["jacsSignature"].pop("signature", None)
+            if sig_version == "jacs-signature-v2":
+                # Native JACS v2 documents sign selected fields + v2 metadata, not
+                # the whole document with an attached jacsPublicKey. Delegate to
+                # JACS's stateless verifier when available.
+                try:
+                    import jacs as _jacs  # type: ignore[import-not-found]
+
+                    verify_doc = copy.deepcopy(doc)
+                    signed_fields = (
+                        jacs_sig.get("fields") if isinstance(jacs_sig, dict) else None
+                    )
+                    if (
+                        isinstance(signed_fields, list)
+                        and "jacsPublicKey" not in signed_fields
+                    ):
+                        verify_doc.pop("jacsPublicKey", None)
+                    ephemeral_agent, _ = _jacs.SimpleAgent.ephemeral("ring-Ed25519")
+                    v_res = ephemeral_agent.verify_with_key(
+                        json.dumps(verify_doc), pub_key_pem
+                    )
+                    jacs_valid = bool(getattr(v_res, "valid", False))
+                except Exception:
+                    # Fallback for mocked/non-native test harnesses.
+                    signing_doc = copy.deepcopy(doc)
+                    if isinstance(signing_doc.get("jacsSignature"), dict):
+                        signing_doc["jacsSignature"].pop("signature", None)
+                    else:
+                        del signing_doc["jacsSignature"]
+                    canonical = canonicalize_json(signing_doc)
+                    jacs_valid = _verify_string(
+                        canonical, sig_b64, pub_key_pem, algorithm=sig_alg
+                    )
             else:
-                del signing_doc["jacsSignature"]
-            canonical = canonicalize_json(signing_doc)
-            jacs_valid = _verify_string(canonical, sig_b64, pub_key_pem)
+                signing_doc = copy.deepcopy(doc)
+                if isinstance(signing_doc.get("jacsSignature"), dict):
+                    signing_doc["jacsSignature"].pop("signature", None)
+                else:
+                    del signing_doc["jacsSignature"]
+                canonical = canonicalize_json(signing_doc)
+                jacs_valid = _verify_string(
+                    canonical, sig_b64, pub_key_pem, algorithm=sig_alg
+                )
             if not jacs_valid:
                 errors.append("JACS signature invalid")
         except Exception as exc:
@@ -3007,7 +3048,17 @@ def verify_agent(
         errors.append("Missing jacsSignature or jacsPublicKey")
 
     # Level 2: DNS verification
-    doc_domain = doc.get("jacsDomain") or ""
+    def _normalize_dns_name(raw: str) -> str:
+        name = raw.strip().rstrip(".")
+        if not name:
+            return ""
+        try:
+            return name.encode("idna").decode("ascii").lower()
+        except Exception:
+            return name.lower()
+
+    sig_domain = jacs_sig.get("agentDomain") if isinstance(jacs_sig, dict) else None
+    doc_domain = doc.get("jacsDomain") or doc.get("jacsAgentDomain") or sig_domain or ""
     domain = doc_domain or require_domain or ""
     if jacs_valid and domain and pub_key_pem:
         dns_valid, dns_msg = _verify_dns(domain, agent_id, pub_key_pem, dns_resolver)
@@ -3045,7 +3096,9 @@ def verify_agent(
     valid = level >= min_level
 
     if require_domain:
-        if doc_domain and doc_domain != require_domain:
+        if doc_domain and _normalize_dns_name(doc_domain) != _normalize_dns_name(
+            require_domain
+        ):
             valid = False
             errors.append(
                 f"Domain mismatch: expected {require_domain}, got {doc_domain}"
