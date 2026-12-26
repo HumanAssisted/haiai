@@ -975,23 +975,26 @@ pub(crate) fn load_public_agent(
     let mut config = read_jacs_config(&config_path, true)?;
     if let Some(label) = storage_label {
         config.merge(default_storage_override(&resolve_storage_label(label)?));
+    } else if config
+        .jacs_default_storage()
+        .as_deref()
+        .map(|label| label == "remote")
+        .unwrap_or(false)
+    {
+        // `remote` is a haiai routed document backend, not a local JACS backend.
+        config.merge(default_storage_override("fs"));
     }
+    // `haiai publish` and `haiai publish --check` load local public metadata and
+    // run their own explicit DNS resolver, so disable JACS's startup DNS lookup.
+    let nothing = jacs::config::Config::new(None, None, None, None, None, None, None, None, None);
+    let mut stand_in = serde_json::to_value(nothing)?;
     if let Some(domain) = domain {
-        let nothing =
-            jacs::config::Config::new(None, None, None, None, None, None, None, None, None);
-        let mut stand_in = serde_json::to_value(nothing)?;
         stand_in["jacs_agent_domain"] = Value::from(domain);
-        // Like JACS when it creates an agent: the DNS record of a new domain is
-        // a condition only if the configuration says so, because the record
-        // cannot be there before it is published.
-        if config.jacs_dns_validate().is_none() {
-            stand_in["jacs_dns_validate"] = Value::from(false);
-        }
-        if config.jacs_dns_required().is_none() {
-            stand_in["jacs_dns_required"] = Value::from(false);
-        }
-        config.merge(serde_json::from_value(stand_in)?);
     }
+    stand_in["jacs_dns_validate"] = Value::from(false);
+    stand_in["jacs_dns_required"] = Value::from(false);
+    stand_in["jacs_dns_strict"] = Value::from(false);
+    config.merge(serde_json::from_value(stand_in)?);
     let folder = |configured: &Option<String>, default: &str| {
         let folder = configured.as_deref().unwrap_or(default);
         real_path(&resolve_config_relative_path(&config_path, folder))
@@ -1012,23 +1015,66 @@ pub(crate) fn load_public_agent(
 }
 
 /// The absolute path of a file or folder that need not exist yet, with links
-/// followed as far as the path exists. Two such paths can be compared.
+/// followed as far as the path exists (including dangling symbolic links). Two
+/// such paths can be compared.
 pub(crate) fn real_path(path: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
     let unusable = |reason: &dyn std::fmt::Display| {
         HaiError::Message(format!("{} is not a usable path: {reason}", path.display()))
     };
-    let mut existing = std::path::absolute(path).map_err(|e| unusable(&e))?;
-    let mut missing = Vec::new();
-    while !existing.exists() {
-        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
-            return Err(unusable(&"it leads through a folder that does not exist"));
-        };
-        missing.push(name.to_owned());
-        existing = parent.to_path_buf();
+    let mut current = std::path::absolute(path).map_err(|e| unusable(&e))?;
+    let mut hops = 0usize;
+    loop {
+        let mut existing = current.clone();
+        let mut missing = Vec::new();
+        let mut dangling_link = None;
+        loop {
+            match std::fs::symlink_metadata(&existing) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() && !existing.exists() {
+                        dangling_link = Some(existing.clone());
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let (Some(name), Some(parent)) = (existing.file_name(), existing.parent())
+                    else {
+                        return Err(unusable(&"it leads through a folder that does not exist"));
+                    };
+                    missing.push(name.to_owned());
+                    existing = parent.to_path_buf();
+                }
+                Err(error) => return Err(unusable(&error)),
+            }
+        }
+        if let Some(link) = dangling_link {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(unusable(&"too many levels of symbolic links"));
+            }
+            let target = std::fs::read_link(&link).map_err(|e| unusable(&e))?;
+            let base = if target.is_absolute() {
+                target
+            } else {
+                let parent = link
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .unwrap_or_else(|| {
+                        link.parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .to_path_buf()
+                    });
+                parent.join(target)
+            };
+            let mut next = std::path::absolute(base).map_err(|e| unusable(&e))?;
+            next.extend(missing.iter().rev());
+            current = next;
+            continue;
+        }
+        let mut real = existing.canonicalize().map_err(|e| unusable(&e))?;
+        real.extend(missing.iter().rev());
+        return Ok(real);
     }
-    let mut real = existing.canonicalize().map_err(|e| unusable(&e))?;
-    real.extend(missing.iter().rev());
-    Ok(real)
 }
 
 fn canonicalize_config_dirs(config: &mut jacs::config::Config, config_path: &Path) -> Result<()> {
@@ -3630,5 +3676,19 @@ jacsVersion: v1
         let summary = extract_summary_from_signed_text(text, "abc-123:v1").unwrap();
         assert_eq!(summary.jacs_type, "unknown");
         assert_eq!(summary.created_at, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_path_resolves_dangling_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let keys = root.join("jacs_keys");
+        std::fs::create_dir(&keys).unwrap();
+        let link = root.join("dangling_out");
+        std::os::unix::fs::symlink(keys.join("future"), &link).unwrap();
+        let resolved = real_path(&link).unwrap();
+        assert_eq!(resolved, keys.join("future"));
+        assert!(resolved.starts_with(&keys));
     }
 }

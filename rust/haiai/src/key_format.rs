@@ -71,14 +71,30 @@ pub(crate) fn canonical_public_key(bytes: &[u8]) -> crate::error::Result<Vec<u8>
         0x03, 0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
     ];
     match bytes.len() {
-        32 | 2592 => Ok(bytes.to_vec()),
-        44 if bytes.starts_with(ED25519_SPKI) => Ok(bytes[ED25519_SPKI.len()..].to_vec()),
+        32 => ed25519_public_key(bytes),
+        2592 => Ok(bytes.to_vec()),
+        44 if bytes.starts_with(ED25519_SPKI) => ed25519_public_key(&bytes[ED25519_SPKI.len()..]),
         2614 if bytes.starts_with(PQ2025_SPKI) => Ok(bytes[PQ2025_SPKI.len()..].to_vec()),
         59 | 65 | 91 => es256_public_key(bytes),
         2689 | 2710 => jacs::crypt::decode_composite_public_key_bytes(bytes)
             .map_err(|_| crate::error::HaiError::Provider("invalid composite public key".into())),
         _ => Err(crate::error::HaiError::Provider(
             "unsupported registry public key".into(),
+        )),
+    }
+}
+
+/// Validate a 32-byte Ed25519 public key via JACS's canonical point + weak-key checks.
+#[cfg(feature = "jacs-crate")]
+fn ed25519_public_key(bytes: &[u8]) -> crate::error::Result<Vec<u8>> {
+    // JACS validates `canonical_verifying_key` (`MalformedKey`) before checking
+    // signature length (`SignatureInvalid`). Passing an empty signature validates
+    // the point without performing a signature match.
+    match jacs::crypt::ringwrapper::verify_string(bytes.to_vec(), "", "") {
+        Ok(()) => Ok(bytes.to_vec()),
+        Err(error) if error.to_string().contains("SignatureInvalid") => Ok(bytes.to_vec()),
+        Err(_) => Err(crate::error::HaiError::Provider(
+            "invalid Ed25519 public key".into(),
         )),
     }
 }
@@ -149,6 +165,12 @@ mod tests {
             let pem = key["public_key_pem"].as_str().unwrap();
             assert!(extract_public_key_bytes(pem).is_err(), "{}", key["name"]);
         }
+        // Reject weak small-order and invalid 32-byte Ed25519 keys.
+        assert!(canonical_public_key(&[0u8; 32]).is_err());
+        assert!(canonical_public_key(&[0xffu8; 32]).is_err());
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        assert!(canonical_public_key(&identity).is_err());
     }
 
     #[test]

@@ -447,6 +447,46 @@ def test_verify_agent_reads_dns_through_rust(
     assert adapter.calls == [("agent.example.com", "agent-1", "PEM")] * 2
 
 
+def test_verify_agent_require_domain_fails_closed_when_dns_fails(
+    dns_adapters: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from haiai import client
+    from haiai.client import HaiClient, verify_agent
+
+    def no_agent(_self: HaiClient) -> None:
+        raise HaiError("ConfigFailed: Config file not found")
+
+    monkeypatch.setattr(HaiClient, "_get_ffi", no_agent)
+    monkeypatch.setattr(client.FFIAdapter, "verified", False)
+    monkeypatch.setattr("haiai.client.canonicalize_json", json.dumps)
+    monkeypatch.setattr("haiai.signing.verify_string", lambda *_args: True)
+
+    # Document without jacsDomain must fail when require_domain is requested and DNS fails,
+    # even at default min_level=1.
+    doc_without_domain = {
+        "jacsId": "agent-1",
+        "jacsPublicKey": "PEM",
+        "jacsSignature": {"signature": "c2lnbmF0dXJl"},
+    }
+    result = verify_agent(doc_without_domain, require_domain="agent.example.com")
+    assert result.jacs_valid is True
+    assert result.dns_valid is False
+    assert result.valid is False
+
+    # Document claiming another domain must fail with domain mismatch even when DNS succeeds.
+    monkeypatch.setattr(client.FFIAdapter, "verified", True)
+    doc_other_domain = {
+        "jacsId": "agent-1",
+        "jacsDomain": "other.example.com",
+        "jacsPublicKey": "PEM",
+        "jacsSignature": {"signature": "c2lnbmF0dXJl"},
+    }
+    mismatch = verify_agent(doc_other_domain, require_domain="agent.example.com")
+    assert mismatch.valid is False
+    assert any("Domain mismatch" in err for err in mismatch.errors)
+
+
 def _registration_output(
     record: dict[str, str],
     domain: str,

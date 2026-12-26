@@ -1090,11 +1090,40 @@ fn write_documents(root: &Path, documents: &[(String, Value)], agent_id: &str) -
                 .set_permissions(everybody_reads)
                 .map_err(failed)?;
         }
-        written.push((file, target));
+        // Snapshot any existing regular file so we can roll back if a later rename fails.
+        let backup = if target.exists() {
+            let existing_bytes = fs::read(&target).map_err(failed)?;
+            let mut backup_file = tempfile::NamedTempFile::new_in(folder).map_err(failed)?;
+            backup_file.write_all(&existing_bytes).map_err(failed)?;
+            #[cfg(unix)]
+            {
+                if let Ok(meta) = fs::metadata(&target) {
+                    let _ = backup_file.as_file().set_permissions(meta.permissions());
+                }
+            }
+            Some(backup_file)
+        } else {
+            None
+        };
+        written.push((file, target, backup));
     }
-    for (file, target) in written {
-        file.persist(&target)
-            .map_err(|error| failed(&target, error.error))?;
+    let mut committed: Vec<(PathBuf, Option<tempfile::NamedTempFile>)> =
+        Vec::with_capacity(written.len());
+    for (file, target, backup) in written {
+        if let Err(error) = file.persist(&target) {
+            for (prev_target, prev_backup) in committed.into_iter().rev() {
+                match prev_backup {
+                    Some(backup_file) => {
+                        let _ = backup_file.persist(&prev_target);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&prev_target);
+                    }
+                }
+            }
+            return Err(failed(&target, error.error));
+        }
+        committed.push((target, backup));
     }
     Ok(())
 }

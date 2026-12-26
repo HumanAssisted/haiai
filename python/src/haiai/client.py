@@ -3007,7 +3007,8 @@ def verify_agent(
         errors.append("Missing jacsSignature or jacsPublicKey")
 
     # Level 2: DNS verification
-    domain = doc.get("jacsDomain", "") or require_domain or ""
+    doc_domain = doc.get("jacsDomain") or ""
+    domain = doc_domain or require_domain or ""
     if jacs_valid and domain and pub_key_pem:
         dns_valid, dns_msg = _verify_dns(domain, agent_id, pub_key_pem, dns_resolver)
         if not dns_valid:
@@ -3043,9 +3044,18 @@ def verify_agent(
 
     valid = level >= min_level
 
-    if require_domain and domain != require_domain:
-        valid = False
-        errors.append(f"Domain mismatch: expected {require_domain}, got {domain}")
+    if require_domain:
+        if doc_domain and doc_domain != require_domain:
+            valid = False
+            errors.append(
+                f"Domain mismatch: expected {require_domain}, got {doc_domain}"
+            )
+        if not dns_valid:
+            valid = False
+            if not any("dns" in e.lower() for e in errors):
+                errors.append(
+                    f"DNS verification failed for required domain {require_domain}"
+                )
 
     return AgentVerificationResult(
         valid=valid,

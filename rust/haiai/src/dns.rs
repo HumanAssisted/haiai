@@ -12,7 +12,7 @@ use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
 use hickory_resolver::TokioResolver;
-use jacs::crypt::hash::hash_public_key;
+use jacs::crypt::hash::{hash_bytes, hash_public_key};
 use jacs::dns::bootstrap::{
     build_dns_record, emit_plain_bind, parse_agent_txt, pubkey_digest_b64, record_owner,
     validate_agent_domain, DigestEncoding,
@@ -106,16 +106,21 @@ impl FromStr for DnsResolver {
         if value.eq_ignore_ascii_case("system") {
             return Ok(Self::system());
         }
-        let url = Url::parse(value).ok().filter(|url| match url.scheme() {
-            "https" => url.has_host(),
-            // Nothing leaves the machine.
-            "http" => match url.host() {
-                Some(Host::Domain(name)) => name == "localhost",
-                Some(Host::Ipv4(address)) => address.is_loopback(),
-                Some(Host::Ipv6(address)) => address.is_loopback(),
-                None => false,
-            },
-            _ => false,
+        let url = Url::parse(value).ok().filter(|url| {
+            if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+                return false;
+            }
+            match url.scheme() {
+                "https" => url.has_host(),
+                // Nothing leaves the machine.
+                "http" => match url.host() {
+                    Some(Host::Domain(name)) => name == "localhost",
+                    Some(Host::Ipv4(address)) => address.is_loopback(),
+                    Some(Host::Ipv6(address)) => address.is_loopback(),
+                    None => false,
+                },
+                _ => false,
+            }
         });
         match url {
             Some(url) => Ok(Self(Kind::Https(url))),
@@ -173,11 +178,20 @@ pub fn record_for_document(agent_json: &str, domain: &str, ttl: u32) -> Result<S
         ));
     }
     let key = extract_public_key_bytes(&key)?;
-    let signed_with = text(&document["jacsSignature"]["publicKeyHash"]);
-    if !signed_with.is_empty() && signed_with != hash_public_key(&key) {
-        return Err(refuse(
-            "jacsPublicKey is not the key that signed the document",
-        ));
+    if let Some(signature) = document.get("jacsSignature").filter(|v| !v.is_null()) {
+        let signed_with = signature
+            .get("publicKeyHash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|hash| !hash.is_empty())
+            .ok_or_else(|| refuse("jacsSignature.publicKeyHash is missing or not a string"))?;
+        let matches_legacy = signed_with.eq_ignore_ascii_case(&hash_public_key(&key));
+        let matches_raw = signed_with.eq_ignore_ascii_case(&hash_bytes(&key));
+        if !matches_legacy && !matches_raw {
+            return Err(refuse(
+                "jacsPublicKey is not the key that signed the document",
+            ));
+        }
     }
 
     let domain = domain_name(domain)?;
@@ -272,9 +286,13 @@ async fn lookup_with(
 }
 
 async fn https_lookup(resolver: &Url, name: &str) -> Result<TxtAnswer> {
-    let client = reqwest::Client::builder()
-        .redirect(same_origin_redirect_policy(MAX_REDIRECTS))
-        .build()?;
+    let mut builder =
+        reqwest::Client::builder().redirect(same_origin_redirect_policy(MAX_REDIRECTS));
+    if resolver.scheme() == "http" {
+        // Loopback HTTP resolvers must never be routed through an external proxy.
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
     let mut url = resolver.clone();
     url.query_pairs_mut()
         .append_pair("name", name)
@@ -604,5 +622,46 @@ mod tests {
         let error = error.to_string();
         assert!(error.contains("DNS lookup failed"), "{error}");
         assert!(!error.contains("account"), "{error}");
+    }
+
+    #[test]
+    fn resolver_rejects_userinfo_and_fragments() {
+        for bad in [
+            "https://user:pass@dns.example.com/resolve",
+            "https://user@dns.example.com/resolve",
+            "https://dns.example.com/resolve#frag",
+            "http://user@127.0.0.1:8080/resolve",
+            "http://127.0.0.1:8080/resolve#frag",
+        ] {
+            assert!(bad.parse::<DnsResolver>().is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn record_for_document_accepts_v2_raw_public_key_hash_and_rejects_missing_hash() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json"))
+                .unwrap();
+        let valid = &vectors["valid"][0];
+        let pem = valid["public_key_pem"].as_str().unwrap();
+        let raw = extract_public_key_bytes(pem).unwrap();
+
+        let v2_doc = serde_json::json!({
+            "jacsId": valid["agent_id"],
+            "jacsPublicKey": pem,
+            "jacsSignature": {
+                "publicKeyHash": hash_bytes(&raw),
+            }
+        });
+        assert!(record_for_document(&v2_doc.to_string(), "agent.example.com", 3600).is_ok());
+
+        let missing_hash_doc = serde_json::json!({
+            "jacsId": valid["agent_id"],
+            "jacsPublicKey": pem,
+            "jacsSignature": {}
+        });
+        assert!(
+            record_for_document(&missing_hash_doc.to_string(), "agent.example.com", 3600).is_err()
+        );
     }
 }

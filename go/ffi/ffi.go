@@ -1261,6 +1261,9 @@ func (c *Client) GetSetupInstructions(domain string, ttl uint32) (json.RawMessag
 	if err := c.checkClosed(); err != nil {
 		return nil, err
 	}
+	if strings.ContainsRune(domain, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "domain must not contain NUL bytes"}
+	}
 	cs := cString(domain)
 	defer C.free(unsafe.Pointer(cs))
 	return parseEnvelope(goString(C.hai_get_setup_instructions(c.handle, cs, C.uint32_t(ttl))))
@@ -1269,6 +1272,12 @@ func (c *Client) GetSetupInstructions(domain string, ttl uint32) (json.RawMessag
 // DNSRecordForDocument returns the DNS record of an agent document that holds the
 // agent's PEM key as "jacsPublicKey", as one zone-file line. It needs no client.
 func DNSRecordForDocument(agentJSON, domain string, ttl uint32) (json.RawMessage, error) {
+	if strings.ContainsRune(agentJSON, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "agent document must not contain NUL bytes"}
+	}
+	if strings.ContainsRune(domain, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "domain must not contain NUL bytes"}
+	}
 	document := cString(agentJSON)
 	defer C.free(unsafe.Pointer(document))
 	name := cString(domain)

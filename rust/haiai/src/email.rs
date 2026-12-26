@@ -509,12 +509,17 @@ async fn verify_parent(
     let refuse = |reason: &str| Err(HaiError::Provider(reason.to_string()));
 
     let from = &parent.payload.headers.from.value;
-    let registry = registry.key_of(from).await?;
+    let from_bare = bare_address(from);
+    if from_bare.is_empty() {
+        return refuse("address is missing or malformed");
+    }
+    let registry = registry.key_of(from_bare).await?;
     if parent.jacs_id != registry.jacs_id {
         return refuse("signer does not match the registry");
     }
     // The key must belong to the address that the forwarded email shows.
-    if !bare_address(from).eq_ignore_ascii_case(bare_address(&registry.email)) {
+    let registry_bare = bare_address(&registry.email);
+    if registry_bare.is_empty() || !from_bare.eq_ignore_ascii_case(registry_bare) {
         return refuse("address does not match the registry");
     }
     if !algorithms_match(&parent.algorithm, &registry.algorithm) {
@@ -621,6 +626,9 @@ impl<'a> Registry<'a> {
 /// from http to https and between `example.com` and `www.example.com`, as on
 /// hai.ai, but never away from https.
 fn is_same_registry(from: &url::Url, to: &url::Url) -> bool {
+    if !to.username().is_empty() || to.password().is_some() {
+        return false;
+    }
     if from.origin() == to.origin() {
         return true;
     }
@@ -798,15 +806,27 @@ pub(crate) fn txt_field<'a>(record: &'a str, field: &str) -> Option<&'a str> {
 }
 
 /// The address in a From header such as `Name <user@domain.com>`.
+/// Rejects malformed or ambiguous multi-angle-bracket headers by returning `""`.
 fn bare_address(from: &str) -> &str {
-    from.rfind('<')
-        .and_then(|start| {
-            from[start + 1..]
-                .find('>')
-                .map(|end| &from[start + 1..start + 1 + end])
-        })
-        .unwrap_or(from)
-        .trim()
+    let trimmed = from.trim();
+    let open_count = trimmed.matches('<').count();
+    let close_count = trimmed.matches('>').count();
+    if open_count == 0 && close_count == 0 {
+        return trimmed;
+    }
+    if open_count != 1 || close_count != 1 {
+        return "";
+    }
+    let Some(start) = trimmed.find('<') else {
+        return "";
+    };
+    let Some(end) = trimmed.find('>') else {
+        return "";
+    };
+    if end <= start + 1 {
+        return "";
+    }
+    trimmed[start + 1..end].trim()
 }
 
 /// Extract the domain part from an email address.
@@ -1834,5 +1854,27 @@ mod tests {
             encoded.contains("%40"),
             "'@' should be percent-encoded, got: {encoded}"
         );
+    }
+
+    #[test]
+    fn bare_address_rejects_ambiguous_angle_brackets_and_same_registry_rejects_userinfo() {
+        assert_eq!(bare_address("alice@example.com"), "alice@example.com");
+        assert_eq!(
+            bare_address("Alice <alice@example.com>"),
+            "alice@example.com"
+        );
+        assert_eq!(
+            bare_address("<victim@example.com> (note <attacker@example.com>)"),
+            ""
+        );
+        assert_eq!(bare_address("<unclosed@example.com"), "");
+        assert_eq!(bare_address("extra>alice@example.com"), "");
+        assert_eq!(bare_address("<>"), "");
+
+        let from = url::Url::parse("https://hai.ai/api/agents/keys/a").unwrap();
+        let with_user = url::Url::parse("https://user:pass@www.hai.ai/api/agents/keys/a").unwrap();
+        let same_host = url::Url::parse("https://www.hai.ai/api/agents/keys/a").unwrap();
+        assert!(!is_same_registry(&from, &with_user));
+        assert!(is_same_registry(&from, &same_host));
     }
 }
