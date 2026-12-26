@@ -481,6 +481,15 @@ class AsyncHaiClient:
             raw_response=data,
         )
 
+    async def get_setup_instructions(
+        self, domain: str, ttl: int = 3600
+    ) -> dict[str, Any]:
+        """Return the DNS record to publish for the loaded agent at a domain.
+
+        The result matches ``HaiClient.get_setup_instructions()``.
+        """
+        return await self._get_ffi().get_setup_instructions(domain, ttl)
+
     async def rotate_keys(
         self,
         hai_url: Optional[str] = None,

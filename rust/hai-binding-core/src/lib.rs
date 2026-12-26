@@ -244,6 +244,11 @@ impl From<serde_json::Error> for HaiBindingError {
 /// Result type for binding-core operations.
 pub type HaiBindingResult<T> = Result<T, HaiBindingError>;
 
+/// What every language gets for a DNS record check.
+fn dns_check_json(check: &haiai::email::DnsRecordCheck) -> String {
+    serde_json::json!({"verified": check.is_verified(), "message": check.to_string()}).to_string()
+}
+
 /// The FFI transports bytes as Base64 only; all request policy and signing
 /// remain in HaiClient/JACS. In particular, callers cannot override audience.
 fn parse_request_auth_input(input: &str) -> HaiBindingResult<(String, String, Vec<u8>)> {
@@ -307,6 +312,9 @@ pub struct HaiClientWrapper {
     base_url: String,
     /// Validated service audience retained when reconstructing remote providers.
     request_auth_audience: String,
+    /// Who answers DNS checks. When absent, `HAI_DNS_RESOLVER` and then the
+    /// default of each check decide.
+    dns_resolver: Option<haiai::dns::DnsResolver>,
 }
 
 impl fmt::Debug for HaiClientWrapper {
@@ -335,6 +343,7 @@ impl HaiClientWrapper {
             jacs_storage_backend: None,
             base_url,
             request_auth_audience,
+            dns_resolver: None,
         })
     }
 
@@ -349,6 +358,9 @@ impl HaiClientWrapper {
     ///   "max_retries": 3
     /// }
     /// ```
+    ///
+    /// `dns_resolver`, also optional, is `system` or the `https://` URL of a
+    /// DNS-over-HTTPS server, and overrules `HAI_DNS_RESOLVER`.
     ///
     /// Requires a `JacsProvider` to be supplied separately since providers
     /// cannot be deserialized from JSON (they hold cryptographic state).
@@ -387,6 +399,12 @@ impl HaiClientWrapper {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        let dns_resolver = match config.get("dns_resolver") {
+            None | Some(Value::Null) => None,
+            // Anything that is not text is refused like a wrong text.
+            Some(value) => Some(value.as_str().unwrap_or_default().parse()?),
+        };
 
         let options = HaiClientOptions {
             base_url,
@@ -437,6 +455,7 @@ impl HaiClientWrapper {
             wrapper.inner = Arc::new(RwLock::new(client));
         }
         wrapper.jacs_storage_backend = jacs_storage_backend;
+        wrapper.dns_resolver = dns_resolver;
         Ok(wrapper)
     }
 
@@ -497,10 +516,16 @@ impl HaiClientWrapper {
             // Fallback to StaticJacsProvider (test-only, produces fake signatures).
             // This provider generates deterministic signatures that will be rejected
             // by the HAI API on every authenticated endpoint.
-            eprintln!(
-                "WARNING: hai-binding-core: No jacs_config_path provided. \
-                 Using test-only StaticJacsProvider. Authenticated API calls will fail."
-            );
+            // A client that only checks DNS records signs nothing.
+            let only_dns = |config: &serde_json::Map<String, Value>| {
+                config.len() == 1 && config.contains_key("dns_resolver")
+            };
+            if !config.as_object().is_some_and(only_dns) {
+                eprintln!(
+                    "WARNING: hai-binding-core: No jacs_config_path provided. \
+                     Using test-only StaticJacsProvider. Authenticated API calls will fail."
+                );
+            }
             Box::new(StaticJacsProvider::new(jacs_id))
         };
 
@@ -622,6 +647,15 @@ impl HaiClientWrapper {
             "public_key_pem": public_key_pem,
         })
         .to_string())
+    }
+
+    /// What to publish for the loaded agent at a domain: `dns_owner` (the name)
+    /// and `dns_record_value` (the bare TXT value) of its DNS record, the same
+    /// record as one zone-file line, and commands for DNS providers.
+    pub async fn get_setup_instructions(&self, domain: &str, ttl: u32) -> HaiBindingResult<String> {
+        let client = self.inner.read().await;
+        let instructions = client.jacs_provider().setup_instructions(domain, ttl)?;
+        Ok(instructions.to_string())
     }
 
     /// Export the agent JSON.
@@ -763,6 +797,8 @@ impl HaiClientWrapper {
 
         // Step 7: Build combined result
         let mut result = serde_json::to_value(&create_result)?;
+        result["dns_owner"] = create_result.dns_owner().into();
+        result["dns_record_value"] = create_result.dns_record_value().into();
         if let Some(obj) = result.as_object_mut() {
             if let Ok(reg_val) = serde_json::to_value(&reg_result) {
                 if let Some(reg_obj) = reg_val.as_object() {
@@ -1509,6 +1545,21 @@ impl HaiClientWrapper {
         let client = self.inner.read().await;
         let result = client.verify_agent_document(&request).await?;
         Ok(serde_json::to_string(&result)?)
+    }
+
+    /// Check that the DNS record of a domain names this public key for this
+    /// agent. Returns `{"verified": bool, "message": string}`.
+    pub async fn verify_agent_dns_record(
+        &self,
+        domain: &str,
+        agent_id: &str,
+        public_key_pem: &str,
+    ) -> HaiBindingResult<String> {
+        let resolver = self.dns_resolver.as_ref();
+        let check =
+            haiai::email::verify_agent_dns_record(domain, agent_id, public_key_pem, resolver)
+                .await?;
+        Ok(dns_check_json(&check))
     }
 
     // =========================================================================
@@ -2444,6 +2495,16 @@ pub(crate) fn parse_extract_opts(s: &str) -> HaiBindingResult<(bool, haiai::Extr
 // SSE streaming standalone functions (global handle access)
 // =============================================================================
 
+/// The DNS record of an agent document that holds the agent's PEM key as
+/// `jacsPublicKey`, as one zone-file line. Needs no client.
+pub fn dns_record_for_document(
+    agent_json: &str,
+    domain: &str,
+    ttl: u32,
+) -> HaiBindingResult<String> {
+    Ok(haiai::dns::record_for_document(agent_json, domain, ttl)?)
+}
+
 /// Poll next SSE event. Returns JSON string or None if connection closed.
 pub async fn sse_next_event(handle_id: u64) -> HaiBindingResult<Option<String>> {
     // Take the connection out of the map to release the lock during await
@@ -2759,6 +2820,66 @@ mod tests {
         let result = HaiClientWrapper::from_config_json("not json", Box::new(provider));
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind, ErrorKind::ConfigFailed);
+    }
+
+    #[test]
+    fn dns_check_has_a_result_and_a_reason() {
+        use haiai::email::DnsRecordCheck;
+
+        let check = dns_check_json(&DnsRecordCheck::VerifiedOlderForm);
+        let check: Value = serde_json::from_str(&check).unwrap();
+        assert_eq!(check["verified"], true);
+
+        let check = dns_check_json(&DnsRecordCheck::Refused("Missing enc field".into()));
+        let check: Value = serde_json::from_str(&check).unwrap();
+        assert_eq!(check["verified"], false);
+        assert_eq!(
+            check["message"],
+            "the DNS record for this agent is broken: Missing enc field"
+        );
+    }
+
+    /// A client whose DNS lookups go to a closed port of this machine.
+    fn wrapper_with_dns(dns_resolver: Value) -> HaiBindingResult<HaiClientWrapper> {
+        let provider = haiai::jacs::StaticJacsProvider::new("test-id");
+        let config = serde_json::json!({"dns_resolver": dns_resolver}).to_string();
+        HaiClientWrapper::from_config_json(&config, Box::new(provider))
+    }
+
+    #[tokio::test]
+    async fn dns_check_uses_the_resolver_of_the_client() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json"))
+                .unwrap();
+        let pem = vectors["valid"][0]["public_key_pem"].as_str().unwrap();
+        let wrapper = wrapper_with_dns(serde_json::json!("http://127.0.0.1:9/resolve")).unwrap();
+        let check = |key| wrapper.verify_agent_dns_record("agent.example.com", "agent-1", key);
+        let error = check(pem).await.unwrap_err();
+        assert!(error.message.contains("DNS lookup failed"), "{error}");
+        // A broken key is refused before any lookup.
+        let error = check("no key").await.unwrap_err();
+        assert!(error.message.contains("PUBLIC KEY"), "{error}");
+    }
+
+    #[test]
+    fn dns_resolver_of_a_client_must_be_usable() {
+        for resolver in [
+            serde_json::json!("sytem"),
+            serde_json::json!(""),
+            serde_json::json!(1),
+            serde_json::json!("http://dns.google"),
+        ] {
+            let error = wrapper_with_dns(resolver).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert!(error.message.contains("HAI_DNS_RESOLVER"), "{error}");
+        }
+        for resolver in [
+            serde_json::json!("system"),
+            serde_json::json!("https://dns.example.com"),
+            Value::Null,
+        ] {
+            wrapper_with_dns(resolver).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -3109,6 +3230,33 @@ mod tests {
         assert!(header.starts_with("JACS v2."));
     }
 
+    #[tokio::test]
+    async fn setup_instructions_need_the_local_provider() {
+        let (_temp, config_path) = write_temp_media_fixture_config();
+        let wrapper = build_media_wrapper(&config_path);
+        let setup = wrapper
+            .get_setup_instructions("agent.example.com", 300)
+            .await
+            .expect("setup instructions");
+        let setup: Value = serde_json::from_str(&setup).unwrap();
+        let (name, value) = (&setup["dns_owner"], &setup["dns_record_value"]);
+        assert_eq!(name, "_v1.agent.jacs.agent.example.com.");
+        assert_eq!(
+            setup["dns_record_bind"],
+            format!(
+                "{} 300 IN TXT \"{}\"",
+                name.as_str().unwrap(),
+                value.as_str().unwrap()
+            )
+        );
+
+        let without_key =
+            HaiClientWrapper::from_config_json_auto(r#"{"jacs_id":"bootstrap"}"#).unwrap();
+        let error = without_key.get_setup_instructions("agent.example.com", 300);
+        let error = error.await.expect_err("no local key");
+        assert!(error.message.contains("local JACS identity"), "{error:?}");
+    }
+
     #[test]
     fn request_auth_audience_config_rejects_non_string_or_empty_values() {
         for value in [Value::Null, Value::Bool(true), Value::String(String::new())] {
@@ -3280,6 +3428,8 @@ mod tests {
             "connect_ws",
             "ws_next_event",
             "ws_close",
+            // Standalone and without a client, for Go's package function GetDnsRecord.
+            "dns_record_for_document",
         ]
         .into_iter()
         .collect();
@@ -3764,10 +3914,11 @@ mod tests {
             );
         }
         let summary = val.get("summary").unwrap();
-        // 55 base + 11 agreement + 26 jacs_document_store methods = 92 async methods.
-        assert_eq!(summary["async_methods"].as_u64(), Some(92));
+        // 55 base + 2 DNS record + 11 agreement + 26 jacs_document_store methods
+        // = 94 async methods.
+        assert_eq!(summary["async_methods"].as_u64(), Some(94));
         // Includes context-aware request auth and the paired enrollment export.
-        assert_eq!(summary["total_public_methods"].as_u64(), Some(121));
+        assert_eq!(summary["total_public_methods"].as_u64(), Some(123));
     }
 
     #[tokio::test]
@@ -4115,7 +4266,7 @@ mod tests {
                     "agent_name": "requested-agent", "password": "synthetic-registration-password",
                     "algorithm": algorithm, "base_url": server.base_url(),
                     "key_directory": directory.join("keys"), "data_directory": directory.join("data"),
-                    "config_path": config_path,
+                    "config_path": config_path, "domain": "agent.example.com",
                     "registration_key": fixture["existing_identity_register"]["cases"][0]["request"]["registration_key"],
                 }).to_string()).await.expect("bootstrap result");
                 let data: Value = serde_json::from_str(&result).unwrap();
@@ -4123,6 +4274,11 @@ mod tests {
                 assert_eq!(data["registration_status"], case["expected_status"]);
                 assert_eq!(data["email"], case["expected_email"]);
                 assert_eq!(data["config_path"], config_path.to_string_lossy().as_ref());
+                // The SDKs print the name and the bare value, not the zone-file line.
+                assert_eq!(data["dns_owner"], "_v1.agent.jacs.agent.example.com.");
+                let value = data["dns_record_value"].as_str().unwrap();
+                assert!(value.starts_with("v=jacs; jacs_agent_id="), "{value}");
+                assert!(data["dns_record"].as_str().unwrap().ends_with(&format!(" IN TXT \"{value}\"")));
                 assert!(config_path.exists());
                 assert!(std::path::Path::new(data["private_key_path"].as_str().unwrap()).exists());
                 mock.assert_async().await;

@@ -594,6 +594,17 @@ class FFIAdapter:
         except RuntimeError as err:
             raise map_ffi_error(err) from err
 
+    def verify_agent_dns_record(
+        self, domain: str, agent_id: str, public_key_pem: str
+    ) -> dict[str, Any]:
+        try:
+            raw = self._native.verify_agent_dns_record_sync(
+                domain, agent_id, public_key_pem
+            )
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
     # --- Benchmarks ---
 
     def benchmark(
@@ -668,6 +679,13 @@ class FFIAdapter:
     def export_registration_identity(self) -> dict[str, Any]:
         try:
             raw = self._native.export_registration_identity_sync()
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
+    def get_setup_instructions(self, domain: str, ttl: int) -> dict[str, Any]:
+        try:
+            raw = self._native.get_setup_instructions_sync(domain, ttl)
             return json.loads(raw)
         except RuntimeError as err:
             raise map_ffi_error(err) from err
@@ -1474,6 +1492,17 @@ class AsyncFFIAdapter:
         except RuntimeError as err:
             raise map_ffi_error(err) from err
 
+    async def verify_agent_dns_record(
+        self, domain: str, agent_id: str, public_key_pem: str
+    ) -> dict[str, Any]:
+        try:
+            raw = await self._native.verify_agent_dns_record(
+                domain, agent_id, public_key_pem
+            )
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
     # --- Benchmarks ---
 
     async def benchmark(
@@ -1548,6 +1577,13 @@ class AsyncFFIAdapter:
     async def export_registration_identity(self) -> dict[str, Any]:
         try:
             raw = await self._native.export_registration_identity()
+            return json.loads(raw)
+        except RuntimeError as err:
+            raise map_ffi_error(err) from err
+
+    async def get_setup_instructions(self, domain: str, ttl: int) -> dict[str, Any]:
+        try:
+            raw = await self._native.get_setup_instructions(domain, ttl)
             return json.loads(raw)
         except RuntimeError as err:
             raise map_ffi_error(err) from err

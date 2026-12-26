@@ -315,6 +315,26 @@ func TestNativeSmokeHybridRegistration(t *testing.T) {
 	if err != nil || !strings.HasPrefix(pem, "-----BEGIN PUBLIC KEY-----") {
 		t.Fatal("missing public PEM")
 	}
+	record, err := client.GetSetupInstructions("agent.example.com", 0)
+	if err != nil {
+		t.Fatalf("GetSetupInstructions: %v", err)
+	}
+	if record.DNSOwner != "_v1.agent.jacs.agent.example.com." ||
+		!strings.HasPrefix(record.DNSRecordValue, "v=jacs; jacs_agent_id="+cfg.JacsID+"; ") ||
+		record.DNSRecordBind != record.DNSOwner+` 3600 IN TXT "`+record.DNSRecordValue+`"` {
+		t.Fatalf("unexpected DNS record: %+v", record)
+	}
+	document, err := client.ExportAgentDocumentWithKey()
+	if err != nil {
+		t.Fatalf("ExportAgentDocumentWithKey: %v", err)
+	}
+	line, err := haiai.GetDnsRecord(document, "agent.example.com", 0)
+	if err != nil || line != record.DNSRecordBind {
+		t.Fatalf("GetDnsRecord differs from the setup instructions: %q and %v", line, err)
+	}
+	if _, err := client.GetSetupInstructions("https://agent.example.com", 0); err == nil {
+		t.Fatal("expected an error for a URL in place of a domain")
+	}
 	result, err := client.Register(context.Background(), haiai.RegisterOptions{})
 	if err != nil || result == nil || result.AgentID != "accepted" {
 		t.Fatalf("hybrid registration failed: %v", err)

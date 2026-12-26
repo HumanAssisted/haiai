@@ -19,6 +19,7 @@ Audit of Python/Node CLI and MCP server commands versus Rust replacements, produ
 | update | -- | -- | `update` | Rust-only addition: re-sign agent metadata |
 | rotate | -- | -- | `rotate` | Rust-only addition: key rotation |
 | migrate | -- | -- | `migrate` | Rust-only addition: schema migration |
+| publish | -- | -- | `publish` | Rust-only addition: publish and check an identity at a domain |
 | mcp (start server) | -- | -- | `mcp` | Rust-only: embedded MCP server |
 | jacs passthrough | -- | `jacs <args>` | N/A (separate `jacs` binary) | Node passed through to jacs binary; Rust has dedicated `jacs` CLI |
 
@@ -37,6 +38,7 @@ Audit of Python/Node CLI and MCP server commands versus Rust replacements, produ
 | `update` | Re-sign agent metadata with existing key |
 | `rotate` | Rotate cryptographic keys |
 | `migrate` | Migrate legacy agent to current schema |
+| `publish` | Write the public identity files for a domain, or check what the domain serves |
 | `mcp` | Start embedded HAI + JACS MCP server on stdio |
 
 ## MCP Tool Parity

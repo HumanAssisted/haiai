@@ -97,6 +97,9 @@ func TestRegisterNewAgentDelegatesToFFI(t *testing.T) {
 			"config_path":"/tmp/jacs.config.json",
 			"version":"1.0.0",
 			"algorithm":"ed25519",
+			"dns_record":"_v1.agent.jacs.agent.example. 3600 IN TXT \"v=jacs; ...\"",
+			"dns_owner":"_v1.agent.jacs.agent.example.",
+			"dns_record_value":"v=jacs; ...",
 			"registrations":[]
 		}`))
 	}))
@@ -128,6 +131,9 @@ func TestRegisterNewAgentDelegatesToFFI(t *testing.T) {
 	}
 	if result.PrivateKeyPath != "/tmp/keys/priv.pem" {
 		t.Fatalf("expected private_key_path, got %q", result.PrivateKeyPath)
+	}
+	if result.DNSOwner != "_v1.agent.jacs.agent.example." || result.DNSRecordValue != "v=jacs; ..." {
+		t.Fatalf("expected the DNS name and value, got %q and %q", result.DNSOwner, result.DNSRecordValue)
 	}
 }
 

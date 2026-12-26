@@ -11,13 +11,14 @@ import stat
 import sys
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Optional
 from unittest.mock import MagicMock
 
 import pytest
 
 from haiai import HYBRID_ALGORITHM
 from haiai.client import register_new_agent
+from haiai.errors import HaiError
 
 
 # ---------------------------------------------------------------------------
@@ -378,88 +379,198 @@ def test_public_key_hash_delegates_to_jacs_base64_api(
     assert calls == ["UEVNDQo="]
 
 
+@pytest.fixture
+def dns_adapters(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
+    """Stand-ins for the native DNS check, one for each that Python creates."""
+    from haiai.client import _dns_adapter
+
+    created: list[Any] = []
+
+    class MockAdapter:
+        verified = True
+
+        def __init__(self, config_json: str) -> None:
+            self.config = json.loads(config_json)
+            self.calls: list[tuple[str, str, str]] = []
+            created.append(self)
+
+        def verify_agent_dns_record(
+            self, domain: str, agent_id: str, public_key_pem: str
+        ) -> dict[str, Any]:
+            self.calls.append((domain, agent_id, public_key_pem))
+            return {"verified": self.verified, "message": "what Rust says"}
+
+    monkeypatch.setattr("haiai.client.FFIAdapter", MockAdapter)
+    _dns_adapter.cache_clear()
+    yield created
+    _dns_adapter.cache_clear()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("dns_resolver", [None, "https://dns.example.com"])
+def test_verify_agent_reads_dns_through_rust(
+    verified: bool,
+    dns_resolver: Optional[str],
+    dns_adapters: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from haiai import client
+    from haiai.client import HaiClient, verify_agent
+
+    # The record is public, so the check needs no agent of the verifier.
+    def no_agent(_self: HaiClient) -> None:
+        raise HaiError("ConfigFailed: Config file not found")
+
+    monkeypatch.setattr(HaiClient, "_get_ffi", no_agent)
+    monkeypatch.setattr(client.FFIAdapter, "verified", verified)
+    monkeypatch.setattr("haiai.client.canonicalize_json", json.dumps)
+    monkeypatch.setattr("haiai.signing.verify_string", lambda *_args: True)
+    document = {
+        "jacsId": "agent-1",
+        "jacsDomain": "agent.example.com",
+        "jacsPublicKey": "PEM",
+        "jacsSignature": {"signature": "c2lnbmF0dXJl"},
+    }
+
+    for _ in range(2):
+        result = verify_agent(document, min_level=2, dns_resolver=dns_resolver)
+
+        assert result.dns_valid is verified
+        assert result.valid is verified
+        assert result.level_name == ("domain" if verified else "basic")
+        message = "_v1.agent.jacs.agent.example.com: what Rust says"
+        assert (message in result.errors) is not verified
+
+    # Rust gets the resolver, and one native object serves every call.
+    (adapter,) = dns_adapters
+    assert adapter.config == {"dns_resolver": dns_resolver}
+    assert adapter.calls == [("agent.example.com", "agent-1", "PEM")] * 2
+
+
+def test_verify_agent_require_domain_fails_closed_when_dns_fails(
+    dns_adapters: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from haiai import client
+    from haiai.client import HaiClient, verify_agent
+
+    def no_agent(_self: HaiClient) -> None:
+        raise HaiError("ConfigFailed: Config file not found")
+
+    monkeypatch.setattr(HaiClient, "_get_ffi", no_agent)
+    monkeypatch.setattr(client.FFIAdapter, "verified", False)
+    monkeypatch.setattr("haiai.client.canonicalize_json", json.dumps)
+    monkeypatch.setattr("haiai.signing.verify_string", lambda *_args: True)
+
+    # Document without jacsDomain must fail when require_domain is requested and DNS fails,
+    # even at default min_level=1.
+    doc_without_domain = {
+        "jacsId": "agent-1",
+        "jacsPublicKey": "PEM",
+        "jacsSignature": {"signature": "c2lnbmF0dXJl"},
+    }
+    result = verify_agent(doc_without_domain, require_domain="agent.example.com")
+    assert result.jacs_valid is True
+    assert result.dns_valid is False
+    assert result.valid is False
+
+    # Document claiming another domain must fail with domain mismatch even when DNS succeeds.
+    monkeypatch.setattr(client.FFIAdapter, "verified", True)
+    doc_other_domain = {
+        "jacsId": "agent-1",
+        "jacsDomain": "other.example.com",
+        "jacsPublicKey": "PEM",
+        "jacsSignature": {"signature": "c2lnbmF0dXJl"},
+    }
+    mismatch = verify_agent(doc_other_domain, require_domain="agent.example.com")
+    assert mismatch.valid is False
+    assert any("Domain mismatch" in err for err in mismatch.errors)
+
+
+def _registration_output(
+    record: dict[str, str],
+    domain: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> list[str]:
+    """What register_new_agent prints when the native result holds this record."""
+
+    class MockAdapter(_make_mock_ffi_adapter({})):  # type: ignore[misc, valid-type]
+        def register_new_agent(self, options: dict[str, Any]) -> dict[str, Any]:
+            return {**_fake_register_result(options), **record}
+
+    monkeypatch.setattr("haiai.client.FFIAdapter", MockAdapter)
+
+    try:
+        register_new_agent(
+            name="Agent",
+            owner_email="owner@hai.ai",
+            hai_url="https://hai.ai",
+            key_dir=str(tmp_path / "keys"),
+            config_path=str(tmp_path / "jacs.config.json"),
+            domain=domain,
+            quiet=False,
+        )
+    finally:
+        from haiai.config import reset
+
+        reset()
+
+    return capsys.readouterr().out.splitlines()
+
+
 def test_register_new_agent_prints_ffi_dns_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    captured: dict[str, Any] = {}
+    """An owner pastes the name and the bare value, not the zone-file line."""
+    fixtures = Path(__file__).resolve().parents[2] / "fixtures"
+    vectors = json.loads((fixtures / "dns_record_vectors.json").read_text())
+    agent = vectors["valid"][0]
+    record = {
+        "dns_owner": vectors["record_name"] + ".",
+        "dns_record_value": agent["txt_value"],
+        "dns_record": agent["zone_line"],
+    }
 
-    class MockAdapter(_make_mock_ffi_adapter(captured)):  # type: ignore[misc, valid-type]
-        def register_new_agent(self, options: dict[str, Any]) -> dict[str, Any]:
-            data = _fake_register_result(options)
-            data["dns_record"] = (
-                "v=hai.ai; jacs_agent_id=jacs-123; alg=SHA-256; "
-                "enc=base64; jacs_public_key_hash=from-rust"
-            )
-            return data
+    out = _registration_output(record, vectors["domain"], tmp_path, monkeypatch, capsys)
 
-    monkeypatch.setattr("haiai.client.FFIAdapter", MockAdapter)
-
-    try:
-        register_new_agent(
-            name="Agent",
-            owner_email="owner@hai.ai",
-            hai_url="https://hai.ai",
-            key_dir=str(tmp_path / "keys"),
-            config_path=str(tmp_path / "jacs.config.json"),
-            domain="example.com",
-            quiet=False,
-        )
-    finally:
-        from haiai.config import reset
-
-        reset()
-
-    out = capsys.readouterr().out
-    assert "Name:  _v1.agent.jacs.example.com" in out
-    assert "jacs_public_key_hash=from-rust" in out
+    assert f"  Name:  {vectors['record_name']}." in out
+    assert "  Type:  TXT" in out
+    assert f"  Value: {agent['txt_value']}" in out
 
 
-def test_register_new_agent_fallback_dns_record_matches_fixture(
+def test_register_new_agent_never_builds_a_dns_record_itself(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fixture = json.loads(
-        (
-            Path(__file__).resolve().parents[2] / "fixtures" / "dns_txt_record.json"
-        ).read_text()
-    )
-    captured: dict[str, Any] = {}
+    out = _registration_output({}, "example.com", tmp_path, monkeypatch, capsys)
+    assert not [line for line in out if "TXT" in line or "hash=" in line]
 
-    class MockAdapter(_make_mock_ffi_adapter(captured)):  # type: ignore[misc, valid-type]
-        def register_new_agent(self, options: dict[str, Any]) -> dict[str, Any]:
-            data = _fake_register_result(options)
-            data["jacs_id"] = fixture["agent_json"]["jacsId"]
-            return data
 
-    jacs_mod = types.ModuleType("jacs")
-    jacs_mod.__path__ = []  # type: ignore[attr-defined]
-    jacs_mod.hash_public_key_base64 = (  # type: ignore[attr-defined]
-        lambda _public_key_b64: fixture["expected_public_key_hash"]
-    )
-    monkeypatch.setitem(sys.modules, "jacs", jacs_mod)
-    monkeypatch.setattr("haiai.client.FFIAdapter", MockAdapter)
+def test_get_setup_instructions_returns_the_native_record() -> None:
+    import asyncio
 
-    try:
-        register_new_agent(
-            name="Agent",
-            owner_email="owner@hai.ai",
-            hai_url="https://hai.ai",
-            key_dir=str(tmp_path / "keys"),
-            config_path=str(tmp_path / "jacs.config.json"),
-            domain=fixture["domain"],
-            quiet=False,
-        )
-    finally:
-        from haiai.config import reset
+    from haiai import AsyncHaiClient, HaiClient
+    from tests.conftest import MockAsyncFFIAdapter, MockFFIAdapter
 
-        reset()
+    record = {"dns_owner": "name", "dns_record_value": "value"}
+    client, mock = HaiClient(), MockFFIAdapter()
+    mock.responses["get_setup_instructions"] = record
+    client._ffi = mock
+    assert client.get_setup_instructions("agent.example.com") == record
 
-    out = capsys.readouterr().out
-    assert f"Name:  {fixture['owner'].rstrip('.')}" in out
-    assert f"Value: {fixture['txt_value']}" in out
+    async_client, async_mock = AsyncHaiClient(), MockAsyncFFIAdapter()
+    async_mock.responses["get_setup_instructions"] = record
+    async_client._ffi = async_mock
+    result = async_client.get_setup_instructions("agent.example.com", ttl=300)
+    assert asyncio.run(result) == record
+
+    assert mock.calls[0][1] == ("agent.example.com", 3600)
+    assert async_mock.calls[0][1] == ("agent.example.com", 300)
 
 
 # ---------------------------------------------------------------------------

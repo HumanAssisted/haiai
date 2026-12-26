@@ -21,6 +21,7 @@ use serde_json::Value;
 use std::io::Write as _;
 
 mod media_cmds;
+mod publish_cmd;
 
 /// Characters that must be percent-encoded in URL query values.
 /// Encodes everything except unreserved characters (RFC 3986 section 2.3).
@@ -147,6 +148,54 @@ enum Commands {
         /// Existing config file; otherwise use normal JACS env/default discovery
         #[arg(long)]
         config_path: Option<String>,
+    },
+
+    /// Publish the agent's public identity at your domain, or check it there
+    ///
+    /// With --out, writes the key document and the web identity (did:wba,
+    /// experimental) into a folder that you upload, and prints the DNS record.
+    /// With --check, tests what the domain serves and changes nothing: exit code 0
+    /// if all is ok, 1 if not. Neither reads the private key or needs the password,
+    /// except to sign an Agent Card (--a2a).
+    Publish {
+        /// Domain without https://, such as agent.example.com. Default: the domain of the agent
+        #[arg(long)]
+        domain: Option<String>,
+
+        /// Folder for the files. Only files of this command for the same agent are replaced
+        #[arg(long, required_unless_present = "check")]
+        out: Option<std::path::PathBuf>,
+
+        /// Check the DNS record and the files at the domain
+        #[arg(long, conflicts_with_all = ["out", "a2a", "provider"])]
+        check: bool,
+
+        /// With --check: who answers the DNS lookup. `system`, or the https:// URL of a
+        /// DNS-over-HTTPS server. Default: HAI_DNS_RESOLVER, else the resolver of this machine
+        #[arg(
+            long,
+            value_name = "RESOLVER",
+            requires = "check",
+            conflicts_with = "out"
+        )]
+        dns_resolver: Option<haiai::dns::DnsResolver>,
+
+        /// With --check: for a domain of your own network. Also connect to addresses that are not
+        /// on the public Internet, and through your proxy (HTTPS_PROXY)
+        #[arg(long, requires = "check", conflicts_with = "out")]
+        allow_private_addresses: bool,
+
+        /// Also sign an A2A 1.0 Agent Card for the service that this JSON file describes
+        #[arg(long, value_name = "FILE")]
+        a2a: Option<std::path::PathBuf>,
+
+        /// Also print the DNS record as a command for this provider
+        #[arg(long, value_enum)]
+        provider: Option<publish_cmd::DnsProvider>,
+
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
     },
 
     /// Start the built-in HAIAI MCP server (stdio transport)
@@ -1587,6 +1636,7 @@ async fn main() -> anyhow::Result<()> {
             | Commands::SelfKnowledge { .. }
             | Commands::Deploy { .. }
             | Commands::ExtractMediaSignature { .. }
+            | Commands::Publish { .. }
     ) {
         ensure_agent_password(cli.quiet, cli.password_file.as_deref())
             .context("failed to resolve private key password")?;
@@ -1623,6 +1673,12 @@ async fn main() -> anyhow::Result<()> {
                 validate_registration_key(key.as_deref())?;
             }
 
+            let publish_hint = domain.as_ref().map(|domain| {
+                format!(
+                    "\nPublish the identity at your domain with: \
+                     haiai publish --domain {domain} --out ./public"
+                )
+            });
             let password_resolved = resolve_init_password(cli.password_file.as_deref())?;
             let mut options = CreateAgentOptions {
                 name: name_lower.clone(),
@@ -1657,6 +1713,10 @@ async fn main() -> anyhow::Result<()> {
             println!("  Config:   {}", result.config_path);
             println!("  Keys:     {}", result.key_directory);
             if !result.dns_record.is_empty() {
+                println!("\nDNS record to publish:");
+                println!("  Name:  {}", result.dns_owner());
+                println!("  Type:  TXT");
+                println!("  Value: {}", result.dns_record_value());
                 println!("\nDNS (BIND):\n{}", result.dns_record);
                 println!("Reminder: enable DNSSEC for the zone and publish DS at the registrar.");
             }
@@ -1679,6 +1739,43 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("Agent '{}' created locally.", name_lower);
                 println!("\nStart the MCP server with: haiai mcp");
+            }
+            if let Some(hint) = publish_hint {
+                println!("{hint}");
+            }
+        }
+
+        Commands::Publish {
+            domain,
+            out,
+            check,
+            dns_resolver,
+            allow_private_addresses,
+            a2a,
+            provider,
+            json,
+        } => {
+            let domain = domain.as_deref();
+            // The agent is always local. `remote` is a place for documents only.
+            let storage = effective_storage.as_deref();
+            let storage = storage.filter(|label| *label != "remote");
+            let exit_code = match out {
+                Some(out) if !check => {
+                    let unlock = || ensure_agent_password(cli.quiet, cli.password_file.as_deref());
+                    publish_cmd::handle_publish(
+                        storage, domain, &out, a2a, provider, json, unlock,
+                    )?;
+                    0
+                }
+                _ => {
+                    let mut options = haiai::publish::CheckOptions::default();
+                    options.dns_resolver = dns_resolver;
+                    options.allow_private_addresses = allow_private_addresses;
+                    publish_cmd::handle_check(storage, domain, &options, json).await?
+                }
+            };
+            if exit_code != 0 {
+                std::process::exit(exit_code);
             }
         }
 
@@ -3502,6 +3599,54 @@ mod tests {
     }
 
     #[test]
+    fn parse_publish() {
+        let write = [
+            "haiai",
+            "publish",
+            "--domain",
+            "agent.example.com",
+            "--out",
+            "public",
+        ];
+        let provider = ["--provider", "route53", "--a2a", "service.json", "--json"];
+        let cli = Cli::parse_from(write.iter().chain(&provider));
+        match cli.command {
+            Commands::Publish {
+                domain,
+                out,
+                check,
+                dns_resolver,
+                allow_private_addresses,
+                a2a,
+                provider,
+                json,
+            } => {
+                assert!(dns_resolver.is_none() && !allow_private_addresses);
+                assert_eq!(domain.as_deref(), Some("agent.example.com"));
+                assert_eq!(out, Some("public".into()));
+                assert!(!check && json);
+                assert_eq!(a2a, Some("service.json".into()));
+                assert_eq!(provider, Some(publish_cmd::DnsProvider::Route53));
+            }
+            _ => panic!("expected Publish command"),
+        }
+        assert!(Cli::try_parse_from(["haiai", "publish", "--check"]).is_ok());
+        // One of the two modes, never both.
+        assert!(Cli::try_parse_from(["haiai", "publish"]).is_err());
+        assert!(Cli::try_parse_from(write.iter().chain(&["--check"])).is_err());
+
+        let check = |resolver| ["haiai", "publish", "--check", "--dns-resolver", resolver];
+        for resolver in ["system", haiai::DEFAULT_DNS_RESOLVER] {
+            assert!(Cli::try_parse_from(check(resolver)).is_ok(), "{resolver}");
+        }
+        assert!(Cli::try_parse_from(check("http://dns.google/resolve")).is_err());
+        for flag in ["--dns-resolver=system", "--allow-private-addresses"] {
+            assert!(Cli::try_parse_from(["haiai", "publish", "--check", flag]).is_ok());
+            assert!(Cli::try_parse_from(write.iter().chain(&[flag])).is_err());
+        }
+    }
+
+    #[test]
     fn parse_mcp() {
         let cli = Cli::parse_from(["haiai", "mcp"]);
         assert!(matches!(cli.command, Commands::Mcp));
@@ -3889,8 +4034,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_command_parity_total_count_is_38() {
-        // Manual existing-identity enrollment adds register to the 37 commands.
+    fn cli_command_parity_total_count_is_39() {
+        // The latest addition is publish.
         let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/cli_command_parity.json");
         let raw = std::fs::read_to_string(&fixture_path).expect("read parity fixture");
@@ -3899,11 +4044,8 @@ mod tests {
             .as_u64()
             .expect("total_command_count");
         let count = fixture["commands"].as_array().expect("commands").len() as u64;
-        assert_eq!(
-            total, 38,
-            "total_command_count must be 38 after manual registration"
-        );
-        assert_eq!(count, 38, "commands array length must be 38");
+        assert_eq!(total, 39, "total_command_count must be 39 after publish");
+        assert_eq!(count, 39, "commands array length must be 39");
     }
 
     #[test]

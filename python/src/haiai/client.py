@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Optional, Union
 
@@ -600,6 +601,16 @@ class HaiClient:
             registration_status=data.get("registration_status"),
             email=data.get("email"),
         )
+
+    def get_setup_instructions(self, domain: str, ttl: int = 3600) -> dict[str, Any]:
+        """Return the DNS record to publish for the loaded agent at a domain.
+
+        JACS builds it from the loaded key. ``dns_owner`` is the name of the TXT
+        record and ``dns_record_value`` its bare value. ``dns_record_bind`` is the
+        same record as one zone-file line, and ``provider_commands`` holds ready
+        commands for DNS providers.
+        """
+        return self._get_ffi().get_setup_instructions(domain, ttl)
 
     # ------------------------------------------------------------------
     # key rotation
@@ -2852,34 +2863,13 @@ def register_new_agent(
             "  -> Private key encrypted using JACS_PASSWORD_FILE/JACS_PRIVATE_KEY_PASSWORD"
         )
 
-        if domain:
-            dns_record = data.get("dns_record", "")
-            if dns_record:
-                print("\n--- DNS Setup Instructions ---")
-                print(f"Add this TXT record to your domain '{domain}':")
-                print(f"  Name:  _v1.agent.jacs.{domain}")
-                print("  Type:  TXT")
-                print(f"  Value: {dns_record}")
-                print("DNS verification enables the pro tier.\n")
-            else:
-                # Fallback for older Rust FFI responses that did not include
-                # dns_record. Hashing still delegates to JACS.
-                pub_key_path = Path(data.get("public_key_path", ""))
-                if pub_key_path.is_file():
-                    public_pem = pub_key_path.read_text(encoding="utf-8")
-                    key_hash = _compute_public_key_hash(public_pem)
-                    print("\n--- DNS Setup Instructions ---")
-                    print(f"Add this TXT record to your domain '{domain}':")
-                    print(f"  Name:  _v1.agent.jacs.{domain}")
-                    print("  Type:  TXT")
-                    print(
-                        "  Value: "
-                        f"v=hai.ai; jacs_agent_id={jacs_id}; alg=SHA-256; "
-                        f"enc=base64; jacs_public_key_hash={key_hash}"
-                    )
-                    print("DNS verification enables the pro tier.\n")
-                else:
-                    print()
+        if domain and data.get("dns_record_value"):
+            print("\n--- DNS Setup Instructions ---")
+            print(f"Add this TXT record to your domain '{domain}':")
+            print(f"  Name:  {data.get('dns_owner', '')}")
+            print("  Type:  TXT")
+            print(f"  Value: {data['dns_record_value']}")
+            print("DNS verification enables the pro tier.\n")
         else:
             print()
 
@@ -2908,40 +2898,30 @@ def _compute_public_key_hash(pem: str) -> str:
     return _hash_public_key_base64(pem_b64)
 
 
-def _verify_dns(domain: str, public_key_pem: str) -> tuple[bool, str]:
-    """Verify DNS TXT record for Level 2 domain verification."""
-    try:
-        import dns.resolver
-    except ImportError:
-        return False, "dnspython not installed (pip install jacs[dns])"
+@lru_cache(maxsize=8)
+def _dns_adapter(dns_resolver: Optional[str]) -> FFIAdapter:
+    """The native DNS check. The records are public, so it needs no own agent."""
+    return FFIAdapter(json.dumps({"dns_resolver": dns_resolver}))
 
+
+def _verify_dns(
+    domain: str,
+    agent_id: str,
+    public_key_pem: str,
+    dns_resolver: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Verify the DNS TXT record for Level 2 domain verification.
+
+    The Rust SDK looks the record up and reads it, so Python accepts the same
+    records as the other languages.
+    """
     try:
-        expected_hash = _compute_public_key_hash(public_key_pem)
+        check = _dns_adapter(dns_resolver).verify_agent_dns_record(
+            domain, agent_id, public_key_pem
+        )
     except Exception as exc:
-        return False, str(exc)
-    record_name = f"_v1.agent.jacs.{domain}"
-
-    try:
-        answers = dns.resolver.resolve(record_name, "TXT")
-        for rdata in answers:
-            txt_value = rdata.to_text().strip('"')
-            parts = [part.strip() for part in txt_value.split(";")]
-            values = [
-                part.removeprefix("jacs_public_key_hash=").strip()
-                for part in parts
-                if part.startswith("jacs_public_key_hash=")
-            ]
-            if expected_hash in values:
-                return True, f"DNS TXT record matches at {record_name}"
-        return False, f"DNS TXT record found at {record_name} but no matching hash"
-    except dns.resolver.NXDOMAIN:
-        return False, f"No DNS record found at {record_name}"
-    except dns.resolver.NoAnswer:
-        return False, f"No TXT record at {record_name}"
-    except dns.exception.Timeout:
-        return False, f"DNS lookup timed out for {record_name}"
-    except Exception as e:
-        return False, f"DNS lookup failed: {e}"
+        return False, f"DNS verification failed: {exc}"
+    return check["verified"], f"_v1.agent.jacs.{domain}: {check['message']}"
 
 
 # ---------------------------------------------------------------------------
@@ -2954,6 +2934,7 @@ def verify_agent(
     min_level: int = 1,
     require_domain: Optional[str] = None,
     hai_url: str = DEFAULT_BASE_URL,
+    dns_resolver: Optional[str] = None,
 ) -> AgentVerificationResult:
     """Verify another agent's trust level.
 
@@ -2967,6 +2948,9 @@ def verify_agent(
         min_level: Minimum required verification level (1, 2, or 3).
         require_domain: If specified, require agent to be verified for this domain.
         hai_url: HAI server URL.
+        dns_resolver: Who answers the DNS lookup of level 2: ``"system"``, or the
+            ``https://`` URL of a DNS-over-HTTPS server. Default: the environment
+            variable ``HAI_DNS_RESOLVER``, or else the resolver of this machine.
 
     Returns:
         AgentVerificationResult with verification status at all levels.
@@ -2999,22 +2983,72 @@ def verify_agent(
 
     if isinstance(jacs_sig, dict):
         sig_b64 = jacs_sig.get("signature", "")
+        sig_alg = jacs_sig.get("signingAlgorithm") or "pq2025"
+        sig_version = jacs_sig.get("signatureContentVersion")
     elif isinstance(jacs_sig, str):
         sig_b64 = jacs_sig
+        sig_alg = "pq2025"
+        sig_version = None
     else:
         sig_b64 = ""
+        sig_alg = "pq2025"
+        sig_version = None
 
     if sig_b64 and pub_key_pem:
         try:
             import copy
+            import inspect
 
-            signing_doc = copy.deepcopy(doc)
-            if isinstance(signing_doc.get("jacsSignature"), dict):
-                signing_doc["jacsSignature"].pop("signature", None)
+            def _call_verify(data: str, sig: str, key: str, alg: str) -> bool:
+                try:
+                    params = inspect.signature(_verify_string).parameters
+                    accepts_alg = "algorithm" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_alg = True
+                if accepts_alg:
+                    return bool(_verify_string(data, sig, key, algorithm=alg))
+                return bool(_verify_string(data, sig, key))
+
+            if sig_version == "jacs-signature-v2":
+                # Native JACS v2 documents sign selected fields + v2 metadata, not
+                # the whole document with an attached jacsPublicKey. Delegate to
+                # JACS's stateless verifier when available.
+                try:
+                    import jacs as _jacs  # type: ignore[import-not-found]
+
+                    verify_doc = copy.deepcopy(doc)
+                    signed_fields = (
+                        jacs_sig.get("fields") if isinstance(jacs_sig, dict) else None
+                    )
+                    if (
+                        isinstance(signed_fields, list)
+                        and "jacsPublicKey" not in signed_fields
+                    ):
+                        verify_doc.pop("jacsPublicKey", None)
+                    ephemeral_agent, _ = _jacs.SimpleAgent.ephemeral("ring-Ed25519")
+                    v_res = ephemeral_agent.verify_with_key(
+                        json.dumps(verify_doc), pub_key_pem
+                    )
+                    jacs_valid = bool(getattr(v_res, "valid", False))
+                except Exception:
+                    # Fallback for mocked/non-native test harnesses.
+                    signing_doc = copy.deepcopy(doc)
+                    if isinstance(signing_doc.get("jacsSignature"), dict):
+                        signing_doc["jacsSignature"].pop("signature", None)
+                    else:
+                        del signing_doc["jacsSignature"]
+                    canonical = canonicalize_json(signing_doc)
+                    jacs_valid = _call_verify(canonical, sig_b64, pub_key_pem, sig_alg)
             else:
-                del signing_doc["jacsSignature"]
-            canonical = canonicalize_json(signing_doc)
-            jacs_valid = _verify_string(canonical, sig_b64, pub_key_pem)
+                signing_doc = copy.deepcopy(doc)
+                if isinstance(signing_doc.get("jacsSignature"), dict):
+                    signing_doc["jacsSignature"].pop("signature", None)
+                else:
+                    del signing_doc["jacsSignature"]
+                canonical = canonicalize_json(signing_doc)
+                jacs_valid = _call_verify(canonical, sig_b64, pub_key_pem, sig_alg)
             if not jacs_valid:
                 errors.append("JACS signature invalid")
         except Exception as exc:
@@ -3023,9 +3057,20 @@ def verify_agent(
         errors.append("Missing jacsSignature or jacsPublicKey")
 
     # Level 2: DNS verification
-    domain = doc.get("jacsDomain", "") or require_domain or ""
+    def _normalize_dns_name(raw: str) -> str:
+        name = raw.strip().rstrip(".")
+        if not name:
+            return ""
+        try:
+            return name.encode("idna").decode("ascii").lower()
+        except Exception:
+            return name.lower()
+
+    sig_domain = jacs_sig.get("agentDomain") if isinstance(jacs_sig, dict) else None
+    doc_domain = doc.get("jacsDomain") or doc.get("jacsAgentDomain") or sig_domain or ""
+    domain = doc_domain or require_domain or ""
     if jacs_valid and domain and pub_key_pem:
-        dns_valid, dns_msg = _verify_dns(domain, pub_key_pem)
+        dns_valid, dns_msg = _verify_dns(domain, agent_id, pub_key_pem, dns_resolver)
         if not dns_valid:
             errors.append(dns_msg)
 
@@ -3059,9 +3104,20 @@ def verify_agent(
 
     valid = level >= min_level
 
-    if require_domain and domain != require_domain:
-        valid = False
-        errors.append(f"Domain mismatch: expected {require_domain}, got {domain}")
+    if require_domain:
+        if doc_domain and _normalize_dns_name(doc_domain) != _normalize_dns_name(
+            require_domain
+        ):
+            valid = False
+            errors.append(
+                f"Domain mismatch: expected {require_domain}, got {doc_domain}"
+            )
+        if not dns_valid:
+            valid = False
+            if not any("dns" in e.lower() for e in errors):
+                errors.append(
+                    f"DNS verification failed for required domain {require_domain}"
+                )
 
     return AgentVerificationResult(
         valid=valid,

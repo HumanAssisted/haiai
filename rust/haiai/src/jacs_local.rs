@@ -229,6 +229,31 @@ impl LocalJacsProvider {
         Ok(provider)
     }
 
+    /// Let JACS sign an A2A 1.0 Agent Card for a service, and return it with the
+    /// documents that belong to it, as pairs of path and document.
+    ///
+    /// `service_json` describes the service in the JACS form: `protocolVersion`,
+    /// `messagingUrl`, `skills`, `defaultInputModes` and `defaultOutputModes`.
+    /// JACS signs a card only with a `pq2025` key.
+    pub fn a2a_documents(&self, service_json: &str) -> Result<Vec<(String, Value)>> {
+        let mut agent = self
+            .agent
+            .lock()
+            .map_err(|e| HaiError::Provider(format!("failed to lock JACS agent: {e}")))?;
+        let key_directory = agent
+            .key_paths()
+            .map(|paths| paths.key_directory.clone())
+            .unwrap_or_default();
+        jacs::a2a::extension::generate_well_known_documents_with_options(
+            &mut agent,
+            &key_directory,
+            None,
+            None,
+            Some(service_json),
+        )
+        .map_err(|e| HaiError::Provider(format!("JACS wrote no Agent Card: {e}")))
+    }
+
     fn load_config(
         config_path: Option<&Path>,
         storage_label: Option<&str>,
@@ -237,23 +262,7 @@ impl LocalJacsProvider {
     ) -> Result<Self> {
         let _config_env_lock = lock_jacs_config_env();
         let config_path = resolve_jacs_config_path(config_path);
-        let mut config = jacs::config::Config::from_file(&config_path.display().to_string())
-            .map_err(|e| {
-                HaiError::Provider(format!(
-                    "failed to load config from {}: {e}",
-                    config_path.display()
-                ))
-            })?;
-        // Defensive: preserve config_dir through apply_env_overrides.
-        // config_dir is #[serde(skip)] metadata that must survive env overrides
-        // so that Agent::from_config resolves storage paths relative to the
-        // config file, not CWD. See Issue 024.
-        if apply_env_overrides {
-            let saved_config_dir = config.config_dir().map(std::path::PathBuf::from);
-            config.apply_env_overrides();
-            config.set_config_dir(saved_config_dir);
-        }
-        canonicalize_config_dirs(&mut config, &config_path)?;
+        let mut config = read_jacs_config(&config_path, apply_env_overrides)?;
         let document_dir = resolve_config_relative_path(
             &config_path,
             config
@@ -932,6 +941,142 @@ fn resolve_config_relative_path(config_path: &Path, candidate: &str) -> PathBuf 
     }
 }
 
+fn read_jacs_config(config_path: &Path, apply_env_overrides: bool) -> Result<jacs::config::Config> {
+    let mut config =
+        jacs::config::Config::from_file(&config_path.display().to_string()).map_err(|e| {
+            HaiError::Provider(format!(
+                "failed to load config from {}: {e}",
+                config_path.display()
+            ))
+        })?;
+    // Defensive: preserve config_dir through apply_env_overrides.
+    // config_dir is #[serde(skip)] metadata that must survive env overrides
+    // so that Agent::from_config resolves storage paths relative to the
+    // config file, not CWD. See Issue 024.
+    if apply_env_overrides {
+        let saved_config_dir = config.config_dir().map(std::path::PathBuf::from);
+        config.apply_env_overrides();
+        config.set_config_dir(saved_config_dir);
+    }
+    canonicalize_config_dirs(&mut config, config_path)?;
+    Ok(config)
+}
+
+/// Load the public half of a configured agent: no password is needed and no
+/// private key is read. `domain` stands in for the configured domain. Also
+/// returns the configuration file and the key and data folders.
+pub(crate) fn load_public_agent(
+    config_path: Option<&Path>,
+    storage_label: Option<&str>,
+    domain: Option<&str>,
+) -> Result<(jacs::agent::Agent, Vec<PathBuf>)> {
+    let _config_env_lock = lock_jacs_config_env();
+    let config_path = resolve_jacs_config_path(config_path);
+    let mut config = read_jacs_config(&config_path, true)?;
+    if let Some(label) = storage_label {
+        config.merge(default_storage_override(&resolve_storage_label(label)?));
+    } else if config
+        .jacs_default_storage()
+        .as_deref()
+        .map(|label| label == "remote")
+        .unwrap_or(false)
+    {
+        // `remote` is a haiai routed document backend, not a local JACS backend.
+        config.merge(default_storage_override("fs"));
+    }
+    // `haiai publish` and `haiai publish --check` load local public metadata and
+    // run their own explicit DNS resolver, so disable JACS's startup DNS lookup.
+    let nothing = jacs::config::Config::new(None, None, None, None, None, None, None, None, None);
+    let mut stand_in = serde_json::to_value(nothing)?;
+    if let Some(domain) = domain {
+        stand_in["jacs_agent_domain"] = Value::from(domain);
+    }
+    stand_in["jacs_dns_validate"] = Value::from(false);
+    stand_in["jacs_dns_required"] = Value::from(false);
+    stand_in["jacs_dns_strict"] = Value::from(false);
+    config.merge(serde_json::from_value(stand_in)?);
+    let folder = |configured: &Option<String>, default: &str| {
+        let folder = configured.as_deref().unwrap_or(default);
+        real_path(&resolve_config_relative_path(&config_path, folder))
+    };
+    let private_paths = vec![
+        folder(config.jacs_key_directory(), "./jacs_keys")?,
+        // The SQLite database lies in the data folder too.
+        folder(config.jacs_data_directory(), "./jacs_data")?,
+        real_path(&config_path)?,
+    ];
+    let agent = jacs::agent::Agent::from_config_public_only(config).map_err(|e| {
+        HaiError::Provider(format!(
+            "failed to load the public identity from {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    Ok((agent, private_paths))
+}
+
+/// The absolute path of a file or folder that need not exist yet, with links
+/// followed as far as the path exists (including dangling symbolic links). Two
+/// such paths can be compared.
+pub(crate) fn real_path(path: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let unusable = |reason: &dyn std::fmt::Display| {
+        HaiError::Message(format!("{} is not a usable path: {reason}", path.display()))
+    };
+    let mut current = std::path::absolute(path).map_err(|e| unusable(&e))?;
+    let mut hops = 0usize;
+    loop {
+        let mut existing = current.clone();
+        let mut missing = Vec::new();
+        let mut dangling_link = None;
+        loop {
+            match std::fs::symlink_metadata(&existing) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() && !existing.exists() {
+                        dangling_link = Some(existing.clone());
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let (Some(name), Some(parent)) = (existing.file_name(), existing.parent())
+                    else {
+                        return Err(unusable(&"it leads through a folder that does not exist"));
+                    };
+                    missing.push(name.to_owned());
+                    existing = parent.to_path_buf();
+                }
+                Err(error) => return Err(unusable(&error)),
+            }
+        }
+        if let Some(link) = dangling_link {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(unusable(&"too many levels of symbolic links"));
+            }
+            let target = std::fs::read_link(&link).map_err(|e| unusable(&e))?;
+            let base = if target.is_absolute() {
+                target
+            } else {
+                let parent = link
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .unwrap_or_else(|| {
+                        link.parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .to_path_buf()
+                    });
+                parent.join(target)
+            };
+            let mut next = std::path::absolute(base).map_err(|e| unusable(&e))?;
+            next.extend(missing.iter().rev());
+            current = next;
+            continue;
+        }
+        let mut real = existing.canonicalize().map_err(|e| unusable(&e))?;
+        real.extend(missing.iter().rev());
+        return Ok(real);
+    }
+}
+
 fn canonicalize_config_dirs(config: &mut jacs::config::Config, config_path: &Path) -> Result<()> {
     let data_dir = config
         .jacs_data_directory()
@@ -1261,6 +1406,10 @@ impl JacsProvider for LocalJacsProvider {
         ))
     }
 
+    fn setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        self.get_setup_instructions(domain, ttl)
+    }
+
     fn export_agent_json(&self) -> Result<String> {
         // Export the same in-memory identity used by public_key_pem and
         // request auth. A fresh config lookup could resolve a different key.
@@ -1377,20 +1526,11 @@ impl JacsAgentLifecycle for LocalJacsProvider {
         let (_agent, info) =
             simple::advanced::quickstart(name, domain, description, algorithm, config_path)
                 .map_err(|e| HaiError::Provider(format!("quickstart failed: {e}")))?;
-
-        Ok(serde_json::json!({
-            "agent_id": info.agent_id,
-            "name": info.name,
-            "version": info.version,
-            "algorithm": info.algorithm,
-            "config_path": info.config_path,
-            "public_key_path": info.public_key_path,
-            "private_key_path": info.private_key_path,
-            "data_directory": info.data_directory,
-            "key_directory": info.key_directory,
-            "domain": info.domain,
-            "dns_record": info.dns_record,
-        }))
+        let created = map_agent_info(info);
+        let mut result = serde_json::to_value(&created)?;
+        result["dns_owner"] = created.dns_owner().into();
+        result["dns_record_value"] = created.dns_record_value().into();
+        Ok(result)
     }
 
     fn reencrypt_key(&self, old_password: &str, new_password: &str) -> Result<()> {
@@ -1400,6 +1540,8 @@ impl JacsAgentLifecycle for LocalJacsProvider {
     }
 
     fn get_setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        // The instructions hold commands with this name, for a shell.
+        let domain = &crate::dns::domain_name(domain)?;
         let simple = self.load_simple_agent()?;
         let instructions = simple::advanced::get_setup_instructions(&simple, domain, ttl)
             .map_err(|e| HaiError::Provider(format!("get_setup_instructions failed: {e}")))?;
@@ -2979,6 +3121,30 @@ fn resolve_jacs_config_path(config_path: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_paths_can_be_compared() {
+        // Another test changes the working folder.
+        let _guard = crate::test_support::env_lock();
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let missing = "no-such-folder/keys";
+        assert_eq!(real_path(Path::new(missing)).unwrap(), here.join(missing));
+        assert_eq!(
+            real_path(Path::new("src/../src")).unwrap(),
+            here.join("src")
+        );
+        assert!(real_path(Path::new("no-such-folder/../keys")).is_err());
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("private")).unwrap();
+            std::os::unix::fs::symlink(root.join("private"), root.join("link")).unwrap();
+            let real = real_path(&root.join("link/new/keys")).unwrap();
+            assert_eq!(real, root.join("private/new/keys"));
+        }
+    }
     use crate::jacs::JacsMediaProvider;
 
     #[test]
@@ -3510,5 +3676,19 @@ jacsVersion: v1
         let summary = extract_summary_from_signed_text(text, "abc-123:v1").unwrap();
         assert_eq!(summary.jacs_type, "unknown");
         assert_eq!(summary.created_at, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_path_resolves_dangling_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let keys = root.join("jacs_keys");
+        std::fs::create_dir(&keys).unwrap();
+        let link = root.join("dangling_out");
+        std::os::unix::fs::symlink(keys.join("future"), &link).unwrap();
+        let resolved = real_path(&link).unwrap();
+        assert_eq!(resolved, keys.join("future"));
+        assert!(resolved.starts_with(&keys));
     }
 }

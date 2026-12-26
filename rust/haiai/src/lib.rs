@@ -41,6 +41,8 @@ pub mod agent;
 pub mod client;
 pub mod config;
 #[cfg(feature = "jacs-crate")]
+pub mod dns;
+#[cfg(feature = "jacs-crate")]
 pub mod document_store;
 #[cfg(feature = "jacs-crate")]
 pub mod email;
@@ -52,6 +54,10 @@ pub mod jacs_local;
 pub mod jacs_remote;
 pub mod key_format;
 pub mod mime;
+#[cfg(feature = "jacs-crate")]
+mod public_address;
+#[cfg(feature = "jacs-crate")]
+pub mod publish;
 mod request_auth;
 pub mod self_knowledge;
 pub mod types;

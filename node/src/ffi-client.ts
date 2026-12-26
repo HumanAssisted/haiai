@@ -113,6 +113,7 @@ interface NativeHaiClient {
   verifyDocument(document: string): Promise<string>;
   getVerification(agentId: string): Promise<string>;
   verifyAgentDocument(requestJson: string): Promise<string>;
+  verifyAgentDnsRecord(domain: string, agentId: string, publicKeyPem: string): Promise<string>;
 
   // Benchmarks
   benchmark(name?: string | null, tier?: string | null): Promise<string>;
@@ -147,6 +148,7 @@ interface NativeHaiClient {
   // JACS Export
   exportAgentJson(): Promise<string>;
   exportRegistrationIdentity(): Promise<string>;
+  getSetupInstructions(domain: string, ttl: number): Promise<string>;
 
   // Client State
   jacsId(): Promise<string>;
@@ -876,6 +878,19 @@ export class FFIClientAdapter {
     }
   }
 
+  async verifyAgentDnsRecord(
+    domain: string,
+    agentId: string,
+    publicKeyPem: string,
+  ): Promise<Record<string, unknown>> {
+    try {
+      const json = await this.native.verifyAgentDnsRecord(domain, agentId, publicKeyPem);
+      return JSON.parse(json) as Record<string, unknown>;
+    } catch (err) {
+      throw mapFFIError(err);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Benchmarks
   // ---------------------------------------------------------------------------
@@ -1064,6 +1079,15 @@ export class FFIClientAdapter {
   async exportRegistrationIdentity(): Promise<Record<string, unknown>> {
     try {
       const json = await this.native.exportRegistrationIdentity();
+      return JSON.parse(json) as Record<string, unknown>;
+    } catch (err) {
+      throw mapFFIError(err);
+    }
+  }
+
+  async getSetupInstructions(domain: string, ttl: number): Promise<Record<string, unknown>> {
+    try {
+      const json = await this.native.getSetupInstructions(domain, ttl);
       return JSON.parse(json) as Record<string, unknown>;
     } catch (err) {
       throw mapFFIError(err);

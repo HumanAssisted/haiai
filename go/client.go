@@ -402,10 +402,56 @@ func (c *Client) registrationIdentity() (string, string, error) {
 	return pair.AgentJSON, pair.PublicKey, nil
 }
 
+// ExportAgentDocumentWithKey returns the signed document of the loaded agent with
+// its PEM key added as "jacsPublicKey", the form that [GetDnsRecord] and
+// [GetWellKnownJson] need. The key is not part of the signed content.
+func (c *Client) ExportAgentDocumentWithKey() (string, error) {
+	agentJSON, pem, err := c.ExportRegistrationIdentity()
+	if err != nil {
+		return "", err
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(agentJSON), &document); err != nil {
+		return "", wrapError(ErrInvalidResponse, err, "failed to decode the agent document")
+	}
+	key, err := json.Marshal(pem)
+	if err != nil {
+		return "", wrapError(ErrInvalidResponse, err, "failed to encode the public key")
+	}
+	document["jacsPublicKey"] = key
+	complete, err := json.Marshal(document)
+	if err != nil {
+		return "", wrapError(ErrInvalidResponse, err, "failed to encode the agent document")
+	}
+	return string(complete), nil
+}
+
 // PublicKeyPEM returns the loaded JACS identity's public key in registration format.
 func (c *Client) PublicKeyPEM() (string, error) {
 	_, pem, err := c.ExportRegistrationIdentity()
 	return pem, err
+}
+
+// GetSetupInstructions returns the DNS record to publish for the loaded agent at
+// a domain: its name, its bare TXT value and commands for DNS providers. JACS
+// builds it from the loaded key. If ttl is 0, it defaults to 3600.
+func (c *Client) GetSetupInstructions(domain string, ttl uint32) (*SetupInstructions, error) {
+	native, ok := c.ffi.(FFIDNSClient)
+	if !ok {
+		return nil, newError(ErrJacsNotLoaded, "setup instructions require a local JACS provider")
+	}
+	if ttl == 0 {
+		ttl = 3600
+	}
+	raw, err := native.GetSetupInstructions(domain, ttl)
+	if err != nil {
+		return nil, mapFFIErr(err)
+	}
+	var result SetupInstructions
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, wrapError(ErrInvalidResponse, err, "failed to decode setup instructions")
+	}
+	return &result, nil
 }
 
 // Register registers the agent with HAI. When AgentJSON is empty, the native

@@ -332,6 +332,31 @@
       "auth_required": false
     },
     {
+      "name": "verify_agent_dns_record",
+      "category": "async",
+      "group": "verification",
+      "params": {
+        "domain": "string",
+        "agent_id": "string",
+        "public_key_pem": "string"
+      },
+      "returns": "string (JSON: verified, message)",
+      "auth_required": false,
+      "notes": "Looks up the TXT record at _v1.agent.jacs.<domain>: with the resolver of the machine, or with the one that dns_resolver in the client config or HAI_DNS_RESOLVER names (system, or the https:// URL of a DNS-over-HTTPS server). JACS reads the record. Older haiai records count too."
+    },
+    {
+      "name": "get_setup_instructions",
+      "category": "async",
+      "group": "jacs_delegation",
+      "params": {
+        "domain": "string",
+        "ttl": "u32"
+      },
+      "returns": "SetupInstructions of JACS (JSON)",
+      "auth_required": false,
+      "notes": "Local, no request. dns_owner and dns_record_value are the name and the bare value to publish. Needs jacs_config_path."
+    },
+    {
       "name": "verify_document",
       "category": "async",
       "group": "verification",
@@ -1223,13 +1248,13 @@
     }
   ],
   "summary": {
-    "async_methods": 92,
+    "async_methods": 94,
     "streaming_methods": 6,
     "callback_methods": 2,
     "sync_methods": 14,
     "mutating_methods": 2,
     "excluded_methods": 5,
-    "total_public_methods": 121,
-    "binding_core_scope": "92 async + 6 streaming + 2 callback + 14 sync + 2 mutating = 116 methods"
+    "total_public_methods": 123,
+    "binding_core_scope": "94 async + 6 streaming + 2 callback + 14 sync + 2 mutating = 118 methods"
   }
 }

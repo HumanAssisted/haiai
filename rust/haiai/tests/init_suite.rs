@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use haiai::{CreateAgentOptions, JacsProvider, LocalJacsProvider};
+use haiai::{CreateAgentOptions, JacsAgentLifecycle, JacsProvider, LocalJacsProvider};
 use uuid::Uuid;
 
 static INIT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -110,6 +110,96 @@ fn local_provider_loads_created_agent_and_signs() {
 
     let exported_agent = provider.export_agent_json().expect("export agent");
     assert!(exported_agent.contains("\"jacsId\""));
+}
+
+#[test]
+fn created_agent_gives_the_dns_name_and_value_apart() {
+    let _lock = INIT_TEST_LOCK.lock().expect("lock init tests");
+    std::env::set_var("JACS_PRIVATE_KEY_PASSWORD", "TestPass!123");
+    let domain = "agent.example.com";
+    for algorithm in ["pq2025", "ed25519", haiai::HYBRID_ALGORITHM] {
+        let paths = InitPaths::new();
+        let mut options = paths.to_options();
+        options.algorithm = Some(algorithm.to_string());
+        options.domain = Some(domain.to_string());
+        let created = LocalJacsProvider::create_agent_with_options(&options).expect("create agent");
+
+        assert_eq!(created.dns_owner(), "_v1.agent.jacs.agent.example.com.");
+        let (name, value) = (created.dns_owner(), created.dns_record_value());
+        assert_eq!(
+            created.dns_record,
+            format!("{name} 3600 IN TXT \"{value}\"")
+        );
+        let provider = LocalJacsProvider::from_config_path(Some(&paths.config_path()), None)
+            .expect("load provider");
+
+        // The commands in the instructions are for a shell, so this must be a name.
+        for not_a_domain in [
+            "",
+            "https://agent.example.com",
+            "a.example.com; id",
+            "127.0.0.1",
+        ] {
+            let setup = JacsAgentLifecycle::get_setup_instructions(&provider, not_a_domain, 3600);
+            assert!(setup.is_err(), "{not_a_domain}");
+        }
+        let setup =
+            JacsAgentLifecycle::get_setup_instructions(&provider, "b\u{fc}cher.example", 60);
+        assert_eq!(
+            setup.expect("setup")["dns_owner"],
+            "_v1.agent.jacs.xn--bcher-kva.example."
+        );
+
+        // An existing agent gives the same record, for any provider wrapper.
+        let boxed: Box<dyn JacsProvider> = Box::new(provider);
+        let setup = boxed.setup_instructions(domain, 3600).expect("setup");
+        assert_eq!(setup["dns_owner"], name);
+        assert_eq!(setup["dns_record_value"], value.as_str());
+        assert_eq!(setup["dns_record_bind"], created.dns_record);
+        for not_a_domain in ["", "https://agent.example.com", "a b.example.com"] {
+            assert!(
+                boxed.setup_instructions(not_a_domain, 3600).is_err(),
+                "{not_a_domain}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_without_a_domain_has_no_dns_record() {
+    let _lock = INIT_TEST_LOCK.lock().expect("lock init tests");
+    let paths = InitPaths::new();
+    let created =
+        LocalJacsProvider::create_agent_with_options(&paths.to_options()).expect("create agent");
+    assert_eq!(created.dns_record, "");
+    assert_eq!(created.dns_owner(), "");
+    assert_eq!(created.dns_record_value(), "");
+}
+
+#[test]
+fn quickstart_gives_the_dns_name_and_value() {
+    let _lock = INIT_TEST_LOCK.lock().expect("lock init tests");
+    let _paths = InitPaths::new();
+    std::env::set_var("JACS_PRIVATE_KEY_PASSWORD", "TestPass!123");
+    std::env::set_var("JACS_KEYCHAIN_BACKEND", "disabled");
+    let created = LocalJacsProvider::quickstart(
+        "quickstart-agent",
+        "agent.example.com",
+        None,
+        Some("ed25519"),
+        Some("jacs.config.json"),
+    )
+    .expect("quickstart");
+    let text = |field: &str| created[field].as_str().expect("text").to_string();
+    assert_eq!(text("dns_owner"), "_v1.agent.jacs.agent.example.com.");
+    assert_eq!(
+        text("dns_record"),
+        format!(
+            "{} 3600 IN TXT \"{}\"",
+            text("dns_owner"),
+            text("dns_record_value")
+        )
+    );
 }
 
 #[test]

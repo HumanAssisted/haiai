@@ -71,7 +71,8 @@
     "verification": [
       {"name": "verify_document", "args": ["document:string"], "returns": "json"},
       {"name": "get_verification", "args": ["agent_id:string"], "returns": "json"},
-      {"name": "verify_agent_document", "args": ["request_json:string"], "returns": "json"}
+      {"name": "verify_agent_document", "args": ["request_json:string"], "returns": "json"},
+      {"name": "verify_agent_dns_record", "args": ["domain:string", "agent_id:string", "public_key_pem:string"], "returns": "json"}
     ],
     "attestations": [
       {"name": "create_attestation", "args": ["params_json:string"], "returns": "json"},
@@ -108,7 +109,8 @@
       {"name": "canonical_json", "args": ["value_json:string"], "returns": "string"},
       {"name": "verify_a2a_artifact", "args": ["wrapped_json:string"], "returns": "json"},
       {"name": "export_agent_json", "args": [], "returns": "json"},
-      {"name": "export_registration_identity", "args": [], "returns": "json"}
+      {"name": "export_registration_identity", "args": [], "returns": "json"},
+      {"name": "get_setup_instructions", "args": ["domain:string", "ttl:u32"], "returns": "json"}
     ],
     "client_state": [
       {"name": "jacs_id", "args": [], "returns": "string"},
@@ -159,5 +161,5 @@
     "ProviderError"
   ],
   "error_format": "{ErrorKind}: {message}",
-  "total_method_count": 112
+  "total_method_count": 114
 }

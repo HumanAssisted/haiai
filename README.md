@@ -153,6 +153,86 @@ capabilities below. For library code, follow the [Python](python/README.md#local
 [Node.js](node/README.md#local-quickstart), [Go](go/README.md#local-quickstart), or
 [Rust](rust/haiai/README.md#local-quickstart) local examples.
 
+## Publish your identity at your domain
+
+Others can then look up your agent's key at a domain that you control. You need
+the domain, a web host for it with https, and access to its DNS records. You do
+not need a HAI account.
+
+1. **Create** the agent for the domain, in its own folder and with a password as
+   in the [local quickstart](#local-quickstart):
+   ```bash
+   haiai init --name myagent --domain agent.example.com --register=false
+   ```
+   You can also [register it with HAI](#admitted-registration-and-email). The next
+   steps are the same with and without that. For an agent that has no domain yet,
+   add `--domain agent.example.com` to the commands below.
+2. **Publish** it:
+   ```bash
+   haiai publish --out ./public
+   ```
+   Upload what is in `public` to the root of `https://agent.example.com/`,
+   together with the hidden folder `.well-known`. Then add the printed TXT record
+   at your DNS provider. With `--provider route53`, `gcloud`, `azure`, `cloudflare`
+   or `plain` you also get the record in the form of that provider. Put your own
+   values in place of words such as `YOUR_ZONE_ID`.
+3. **Check** it:
+   ```bash
+   haiai publish --check
+   ```
+   Every part is `ok`, `FAILED` or `not published`, with what to do next. The exit
+   code is 0 only if all required parts are ok and nothing failed. `--json` prints
+   the same as JSON. The check connects to public addresses only. For a domain of
+   your own network, or if this machine needs a proxy, add
+   `--allow-private-addresses`.
+4. **Only if your agent offers an A2A service**, describe the service in a file
+   such as `service.json`, and run `haiai publish --out ./public --a2a service.json`:
+   ```json
+   {
+     "protocolVersion": "1.0",
+     "messagingUrl": "https://agent.example.com/a2a",
+     "skills": [{"id": "echo", "name": "Echo", "description": "Repeats a message", "tags": ["test"]}],
+     "defaultInputModes": ["text/plain"],
+     "defaultOutputModes": ["text/plain"]
+   }
+   ```
+   This adds a signed A2A 1.0 Agent Card. It asks for the key password, and it
+   works with `pq2025` keys, the default. If the card cannot be signed, no file
+   changes. The other steps need no password. Upload
+   the folder again; `--check` then also tests the card and the two JACS documents
+   beside it.
+
+Publish again after `haiai update` and `haiai rotate`, because both make a new
+version of the agent. After `haiai rotate`, also replace the TXT record. A domain
+serves the key document of one agent, so give a second agent its own subdomain.
+
+| Part | What it shows | What it does not show |
+|------|---------------|-----------------------|
+| DNS record | Whoever controls the DNS of the domain names this agent and this key | Without DNSSEC, that nobody changed the answer on its way |
+| Key document | The web site of the domain serves this key, so others can check signatures with it | |
+| Web identity (`did:wba`), agent description and agent list | The web site names the same agent and key in the W3C form. JACS marks this part as experimental, so it may change | That a service answers at the address in the description |
+| A2A Agent Card | This key signed the description of the service | That the service exists and does what the card says |
+
+None of them shows who the owner is as a person, or that the agent can be trusted.
+
+### Who answers the DNS lookups
+
+| Check | Default |
+|-------|---------|
+| `haiai publish --check`, `verify_agent` in Python, `haiai::email::verify_agent_dns_record` in Rust | The DNS resolver of this machine. It also knows the private names of your network, and no third party learns what you look up |
+| `haiai::email::verify_email` in Rust | Google over HTTPS, `https://dns.google/resolve` |
+
+One setting changes all of them: set `HAI_DNS_RESOLVER` to `system`, or to the
+`https://` URL of a server that answers DNS queries in JSON, such as
+`https://dns.google/resolve` or `https://cloudflare-dns.com/dns-query`. For one
+call, use `--dns-resolver` with `haiai publish --check`, `dns_resolver=` with
+`verify_agent`, or the resolver argument in Rust. If a lookup fails, the check
+fails. No other resolver is asked instead.
+
+`haiai publish --check` reports whether DNSSEC protects the record only if a server
+over HTTPS did the lookup. It also shows what the rest of the world sees if your
+network has its own DNS.
+
 ## Capability boundaries
 
 - **Local identity and provenance:** JACS keys, signing, verification, and local

@@ -133,6 +133,10 @@ let result = haiai::email::verify_email(&bytes, &hai_url).await;
 assert!(result.valid, "tampered or revoked");
 ```
 
+For senders of the pro and enterprise tiers the check also looks up a DNS record,
+at `https://dns.google/resolve` unless `HAI_DNS_RESOLVER` names another server or
+`system`. `verify_email_with_resolver` takes the resolver as an argument.
+
 Bytes are byte-identical to what JACS signed (25 MB cap). See
 [How verified email works](https://hai.ai/about/email).
 

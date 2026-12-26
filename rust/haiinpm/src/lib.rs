@@ -619,6 +619,19 @@ impl HaiClient {
             .map_err(to_napi_err)
     }
 
+    #[napi]
+    pub async fn verify_agent_dns_record(
+        &self,
+        domain: String,
+        agent_id: String,
+        public_key_pem: String,
+    ) -> Result<String> {
+        self.inner
+            .verify_agent_dns_record(&domain, &agent_id, &public_key_pem)
+            .await
+            .map_err(to_napi_err)
+    }
+
     // =========================================================================
     // Benchmarks
     // =========================================================================
@@ -699,6 +712,14 @@ impl HaiClient {
     pub async fn export_registration_identity(&self) -> Result<String> {
         self.inner
             .export_registration_identity()
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn get_setup_instructions(&self, domain: String, ttl: u32) -> Result<String> {
+        self.inner
+            .get_setup_instructions(&domain, ttl)
             .await
             .map_err(to_napi_err)
     }

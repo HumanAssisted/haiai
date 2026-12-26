@@ -304,6 +304,11 @@ class MockFFIAdapter:
     def verify_agent_document(self, request_json: str) -> dict:
         return self._record("verify_agent_document", request_json)
 
+    def verify_agent_dns_record(
+        self, domain: str, agent_id: str, public_key_pem: str
+    ) -> dict:
+        return self._record("verify_agent_dns_record", domain, agent_id, public_key_pem)
+
     # Benchmarks
     def benchmark(self, name: str | None = None, tier: str | None = None) -> dict:
         return self._record("benchmark", name, tier)
@@ -341,6 +346,9 @@ class MockFFIAdapter:
 
     def export_registration_identity(self) -> dict:
         return self._record("export_registration_identity")
+
+    def get_setup_instructions(self, domain: str, ttl: int) -> dict:
+        return self._record("get_setup_instructions", domain, ttl)
 
     def jacs_id_sync(self) -> str:
         return self._record("jacs_id")
@@ -703,6 +711,11 @@ class MockAsyncFFIAdapter(MockFFIAdapter):
     async def verify_agent_document(self, request_json: str) -> dict:  # type: ignore[override]
         return self._record("verify_agent_document", request_json)
 
+    async def verify_agent_dns_record(  # type: ignore[override]
+        self, domain: str, agent_id: str, public_key_pem: str
+    ) -> dict:
+        return self._record("verify_agent_dns_record", domain, agent_id, public_key_pem)
+
     async def benchmark(self, name: str | None = None, tier: str | None = None) -> dict:  # type: ignore[override]
         return self._record("benchmark", name, tier)
 
@@ -720,6 +733,9 @@ class MockAsyncFFIAdapter(MockFFIAdapter):
 
     async def export_registration_identity(self) -> dict:  # type: ignore[override]
         return self._record("export_registration_identity")
+
+    async def get_setup_instructions(self, domain: str, ttl: int) -> dict:  # type: ignore[override]
+        return self._record("get_setup_instructions", domain, ttl)
 
     async def sign_email_raw(self, raw_email_b64: str) -> str:  # type: ignore[override]
         return self._record("sign_email_raw", raw_email_b64)

@@ -240,6 +240,21 @@ fn init_with_domain_shows_dns_record() {
         stdout.contains("DNS") || stdout.contains("DNSSEC"),
         "should show DNS info for domain: {stdout}"
     );
+    // Name, type and bare value stand on their own lines, ready to copy.
+    let line = |label: &str| {
+        let mut lines = stdout.lines().map(str::trim);
+        let found = lines.find_map(|line| line.strip_prefix(label));
+        found
+            .unwrap_or_else(|| panic!("no {label} in {stdout}"))
+            .trim()
+    };
+    let (name, value) = (line("Name:"), line("Value:"));
+    assert_eq!(name, "_v1.agent.jacs.dns-test.example.com.");
+    assert_eq!(line("Type:"), "TXT");
+    let agent_id = line("Agent ID:");
+    assert!(value.starts_with(&format!("v=jacs; jacs_agent_id={agent_id}; alg=SHA-256; ")));
+    let zone_line = format!("{name} 3600 IN TXT \"{value}\"");
+    assert!(stdout.lines().any(|line| line == zone_line), "{stdout}");
 }
 
 // ── Init → MCP end-to-end ───────────────────────────────────────

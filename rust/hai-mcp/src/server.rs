@@ -1,7 +1,7 @@
 use jacs_mcp::JacsMcpServer;
 use rmcp::model::{
-    CallToolRequestParams, Implementation, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerInfo, Tool, ToolsCapability,
+    CallToolRequestParams, Implementation, InitializeResult, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, Tool, ToolsCapability,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -40,7 +40,7 @@ impl HaiMcpServer {
 }
 
 impl ServerHandler for HaiMcpServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> InitializeResult {
         let mut implementation = Implementation::new("hai-mcp", env!("CARGO_PKG_VERSION"));
         implementation.title = Some("HAIAI MCP Server".to_string());
         implementation.website_url = Some(haiai::DEFAULT_BASE_URL.to_string());
@@ -53,7 +53,7 @@ impl ServerHandler for HaiMcpServer {
             })
             .build();
 
-        ServerInfo::new(capabilities)
+        InitializeResult::new(capabilities)
             .with_server_info(implementation)
             .with_instructions(
                 "This MCP server runs locally over stdio only. It embeds the canonical JACS MCP \

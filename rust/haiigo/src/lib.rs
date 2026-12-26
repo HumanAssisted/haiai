@@ -750,6 +750,7 @@ ffi_method_str!(hai_fetch_all_keys, fetch_all_keys);
 ffi_method_str!(hai_verify_document, verify_document);
 ffi_method_str!(hai_get_verification, get_verification);
 ffi_method_str!(hai_verify_agent_document, verify_agent_document);
+ffi_method_str_three_args!(hai_verify_agent_dns_record, verify_agent_dns_record);
 
 // =============================================================================
 // FFI Methods — Benchmarks
@@ -873,6 +874,46 @@ ffi_method_noarg!(
     hai_export_registration_identity,
     export_registration_identity
 );
+
+#[no_mangle]
+pub extern "C" fn hai_get_setup_instructions(
+    handle: HaiClientHandle,
+    domain: *const c_char,
+    ttl: u32,
+) -> *mut c_char {
+    if handle.is_null() {
+        return to_c_string(
+            r#"{"error":{"kind":"Generic","message":"null client handle"}}"#.to_string(),
+        );
+    }
+    let client = unsafe { &*handle }.clone();
+    let domain = unsafe { c_str_to_string(domain) };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        RT.spawn(async move {
+            let r = client.get_setup_instructions(&domain, ttl).await;
+            let _ = tx.send(r);
+        });
+        to_c_string(result_to_json(rx.recv().unwrap()))
+    }));
+    result.unwrap_or_else(|_| panic_json())
+}
+
+/// The DNS record of an agent document as a zone-file line. Needs no client.
+#[no_mangle]
+pub extern "C" fn hai_dns_record_for_document(
+    agent_json: *const c_char,
+    domain: *const c_char,
+    ttl: u32,
+) -> *mut c_char {
+    let agent_json = unsafe { c_str_to_string(agent_json) };
+    let domain = unsafe { c_str_to_string(domain) };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let record = hai_binding_core::dns_record_for_document(&agent_json, &domain, ttl);
+        to_c_string(result_string_to_json(record))
+    }));
+    result.unwrap_or_else(|_| panic_json())
+}
 
 // =============================================================================
 // FFI Methods — Client State (Read)

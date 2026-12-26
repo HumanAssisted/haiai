@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Publish an identity at your domain — 2026-12-24
+
+- New command: `haiai publish --domain agent.example.com --out ./public` writes the files that others fetch from your domain, and prints the DNS record as name, type and value. The files are the key document `.well-known/jacs-pubkey.json` and the web identity (`did:wba`, experimental in JACS). It works for every algorithm. `--provider plain|route53|gcloud|azure|cloudflare` adds the record in the form of that provider.
+- `haiai publish --domain agent.example.com --check` tests the DNS record and the files at the domain, says for each part `ok`, `FAILED` or `not published` and what to do next, and exits with 0 only if all required parts are right.
+- `--check` connects to addresses of the public Internet only, whatever the name servers of the domain answer, and uses no proxy. `--allow-private-addresses` lifts both for a domain of your own network. In Rust it is a field of `haiai::publish::CheckOptions`.
+- `--a2a FILE` also writes a signed A2A 1.0 Agent Card for the service that the file describes. Only this step needs the key password, and JACS signs a card only with a `pq2025` key. Without `--a2a`, no card is written. If the card cannot be signed, the command ends with an error and leaves the folder as it was. When the domain has a card, `--check` also tests the two JACS documents beside it, `jacs-agent.json` and `jacs-extension.json`. The card is valid without them, so a missing one is reported and does not change the exit code. A wrong one does.
+- The command writes public data only. It refuses a folder that contains the keys, the data or the configuration of the agent, does not follow symbolic links below the folder, and replaces only its own files for the same agent, after all new ones are on the disk. Without `--domain` it uses the domain of the agent. `--json` prints one JSON object.
+- The same in Rust: `haiai::publish::PublicIdentity`, which loads an agent without its password, and `LocalJacsProvider::a2a_documents`.
+- `haiai init --domain` ends with the command that publishes the identity.
+
+### One DNS record for JACS and haiai — 2026-12-24
+
+- The email check accepts the DNS record that JACS tells an owner to publish (`v=jacs; ...; jac_public_key_hash=...`), for the agent id that the registry returned. Until now it accepted only the older haiai form (`v=hai.ai; ...; jacs_public_key_hash=...`). That form still counts if there is no `v=jacs` record for the agent and it does not name another agent. Unrelated and outdated records at the same name no longer hide a good one, and a long record that arrives in several pieces is joined. If the `v=jacs` record for the agent is broken, contradictory or for another key, the check fails, as it does in JACS.
+- `verify_agent` in Python reads the record through the same Rust code, for the agent that the document names, so it accepts the same records. It still asks the DNS resolver of the machine, so private names keep working. It needs neither `dnspython` nor an agent of your own. The binding method behind it, `verify_agent_dns_record`, exists in all four languages.
+- One setting chooses who answers DNS lookups, for every check: `HAI_DNS_RESOLVER` is `system` or the `https://` URL of a DNS-over-HTTPS server. For one call use `dns_resolver=` with `verify_agent`, `--dns-resolver` with `haiai publish --check`, or the resolver argument in Rust. Without it, `verify_email` asks `https://dns.google/resolve` as before, and the other checks ask the resolver of the machine. A failed lookup is an error and is never repeated elsewhere.
+- Nothing is looked up for a domain that is not a DNS name or a key that cannot be read.
+- A public key may be the raw key or its SubjectPublicKeyInfo (SPKI, the form that OpenSSL writes), for every algorithm that JACS verifies, ES256 included. This holds for the DNS check, `haiai publish --check` and keys from the registry. An ES256 key from the registry counts only if the registry says `es256`.
+- New in Rust: `haiai::email::verify_agent_dns_record` checks a domain, an agent id and a public key, and tells a missing record from another key and from a broken record. `haiai::email::verify_email_with_resolver` and `haiai::dns::DnsResolver` choose the resolver. `verify_dns_public_key` still checks the older form only.
+- `haiai init --domain`, `registerNewAgent` in Node and `register_new_agent` in Python print the name and the bare value of the record that JACS writes. Before, Node printed the name `_jacs.<domain>`, which nothing looks up, and Node and Python printed a whole zone-file line as the value. If you followed those instructions, publish the record that is printed now.
+- The results that hold `dns_record`, one zone-file line, also hold the two parts that a DNS console wants: `dns_owner()` and `dns_record_value()` of `CreateAgentResult` in Rust, `dns_owner` and `dns_record_value` in the JSON of the native bindings, `dnsOwner` and `dnsRecordValue` in Node, `DNSOwner` and `DNSRecordValue` in Go.
+- New for an agent that exists already: `getSetupInstructions` in Node, `get_setup_instructions` in Python and `Client.GetSetupInstructions` in Go return the DNS record of the loaded agent for a domain, with commands for DNS providers.
+- Go: `GetDnsRecord` returns the record that JACS and haiai accept, and `GetWellKnownJson` also gives the signing algorithm and the agent version, which verifiers require. Both need the agent's PEM key in the document as `jacsPublicKey`, because an agent document holds no public key; without it they return an error. The new `Client.ExportAgentDocumentWithKey` returns such a document. What the two functions returned before did not verify for any agent with a `pq2025`, hybrid or `ed25519` key.
+
+### Check forwarded email against the signed link — 2026-12-24
+
+- `verify_email` checks each parent of a forwarded email in the attachment that the signed link (`parent_signature_hash`) names. Another attachment by the same signer no longer counts, and the reported signer comes from the checked attachment. Genuine forwards keep verifying, also when they carry other signed documents by the same agent.
+- A forwarded email is `valid` only if the signature document of every parent is attached and readable. Before, the chain simply ended at a missing one. JACS keeps all of them when it signs a forward.
+- The key of an earlier sender counts only if the registry lists it for the address that the forwarded email shows. Letter case and a display name make no difference.
+- If the result is not `valid`, `error` now always says why: which parts of the email changed, which earlier sender was not verified and for what reason, or that a signature document is missing. Before, `error` was empty in these cases.
+- Signature documents are read as strict JSON, as in JACS, before the registry is asked. All registry requests of one email share one connection pool. An answer of more than 256 KiB is refused, and so is a redirect to another server, except from `http` to `https` and between a domain and its `www` name.
+- Registry and DNS requests of the check end after 30 seconds, like the other SDK requests. A DNS answer of more than 256 KiB is refused. An email with more than 100 forwarded parents is refused with an error. A parent that does not verify is logged as a warning with the reason.
+- All parents of one email together have two minutes. Parents that are left then are not verified, and the log says why.
+
 ### Update vulnerable Rust dependencies — 2026-12-24
 
 - Clear all 26 RustSec advisories in `rust/Cargo.lock`: `crypto-bigint`, `ctutils`, `h2`, `quinn-proto`, `quinn-udp`, `rmcp`, `rustls`, `rustls-webpki`, `serde_json`, `url` and `webpki-root-certs`. The Python binding moves from `pyo3` 0.28 to 0.30. APIs stay the same. Rebuild and redeploy affected binaries to pick up the fixes.

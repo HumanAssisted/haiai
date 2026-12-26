@@ -40,6 +40,7 @@ package ffi
 
 /*
 #cgo LDFLAGS: -lhaiigo
+#include <stdint.h>
 #include <stdlib.h>
 
 // Handle management
@@ -135,6 +136,7 @@ extern char* hai_fetch_all_keys(HaiClientHandle handle, const char* jacs_id);
 extern char* hai_verify_document(HaiClientHandle handle, const char* document);
 extern char* hai_get_verification(HaiClientHandle handle, const char* agent_id);
 extern char* hai_verify_agent_document(HaiClientHandle handle, const char* request_json);
+extern char* hai_verify_agent_dns_record(HaiClientHandle handle, const char* domain, const char* agent_id, const char* public_key_pem);
 
 // Benchmarks
 extern char* hai_benchmark(HaiClientHandle handle, const char* name, const char* tier);
@@ -151,6 +153,8 @@ extern char* hai_build_auth_header(HaiClientHandle handle);
 extern char* hai_build_request_auth_header(HaiClientHandle handle, const char* request_json);
 extern char* hai_export_agent_json(HaiClientHandle handle);
 extern char* hai_export_registration_identity(HaiClientHandle handle);
+extern char* hai_get_setup_instructions(HaiClientHandle handle, const char* domain, uint32_t ttl);
+extern char* hai_dns_record_for_document(const char* agent_json, const char* domain, uint32_t ttl);
 
 // Client State (Read)
 extern char* hai_jacs_id(HaiClientHandle handle);
@@ -1075,6 +1079,32 @@ func (c *Client) VerifyAgentDocument(requestJSON string) (json.RawMessage, error
 	return parseEnvelope(goString(C.hai_verify_agent_document(c.handle, cs)))
 }
 
+// VerifyAgentDnsRecord checks that the DNS record of a domain names this public
+// key for this agent. The result is {"verified": bool, "message": string}.
+func (c *Client) VerifyAgentDnsRecord(domain, agentID, publicKeyPEM string) (json.RawMessage, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.checkClosed(); err != nil {
+		return nil, err
+	}
+	if strings.ContainsRune(domain, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "domain must not contain NUL bytes"}
+	}
+	if strings.ContainsRune(agentID, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "agentID must not contain NUL bytes"}
+	}
+	if strings.ContainsRune(publicKeyPEM, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "publicKeyPEM must not contain NUL bytes"}
+	}
+	csDomain := cString(domain)
+	defer C.free(unsafe.Pointer(csDomain))
+	csAgentID := cString(agentID)
+	defer C.free(unsafe.Pointer(csAgentID))
+	csKey := cString(publicKeyPEM)
+	defer C.free(unsafe.Pointer(csKey))
+	return parseEnvelope(goString(C.hai_verify_agent_dns_record(c.handle, csDomain, csAgentID, csKey)))
+}
+
 // --- Benchmarks ---
 
 // Benchmark starts a benchmark run. Pass empty string "" for name or tier to omit.
@@ -1230,6 +1260,38 @@ func (c *Client) ExportRegistrationIdentity() (json.RawMessage, error) {
 		return nil, err
 	}
 	return parseEnvelope(goString(C.hai_export_registration_identity(c.handle)))
+}
+
+// GetSetupInstructions returns what to publish for the loaded agent at a domain,
+// such as the name and the value of its DNS record.
+func (c *Client) GetSetupInstructions(domain string, ttl uint32) (json.RawMessage, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.checkClosed(); err != nil {
+		return nil, err
+	}
+	if strings.ContainsRune(domain, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "domain must not contain NUL bytes"}
+	}
+	cs := cString(domain)
+	defer C.free(unsafe.Pointer(cs))
+	return parseEnvelope(goString(C.hai_get_setup_instructions(c.handle, cs, C.uint32_t(ttl))))
+}
+
+// DNSRecordForDocument returns the DNS record of an agent document that holds the
+// agent's PEM key as "jacsPublicKey", as one zone-file line. It needs no client.
+func DNSRecordForDocument(agentJSON, domain string, ttl uint32) (json.RawMessage, error) {
+	if strings.ContainsRune(agentJSON, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "agent document must not contain NUL bytes"}
+	}
+	if strings.ContainsRune(domain, '\x00') {
+		return nil, &FFIError{Kind: "Validation", Message: "domain must not contain NUL bytes"}
+	}
+	document := cString(agentJSON)
+	defer C.free(unsafe.Pointer(document))
+	name := cString(domain)
+	defer C.free(unsafe.Pointer(name))
+	return parseEnvelope(goString(C.hai_dns_record_for_document(document, name, C.uint32_t(ttl))))
 }
 
 func (c *Client) ExportAgentJSON() (json.RawMessage, error) {

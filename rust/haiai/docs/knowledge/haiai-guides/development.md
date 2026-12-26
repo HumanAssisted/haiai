@@ -357,7 +357,7 @@ Every API surface is governed by a JSON fixture in `fixtures/`. Tests enforce bi
 | Fixture | What it governs | Test location |
 |---------|----------------|---------------|
 | `mcp_tool_contract.json` | All 28 MCP tool names, properties, and required fields | `rust/hai-mcp/tests/integration.rs`, `python/tests/test_mcp_parity.py` |
-| `cli_command_parity.json` | All 29 CLI commands, args, and types | `rust/haiai-cli/src/main.rs` (mod tests) |
+| `cli_command_parity.json` | All 39 CLI commands, args, and types | `rust/haiai-cli/src/main.rs` (mod tests) |
 | `ffi_method_parity.json` | All 68 FFI binding methods across 12 categories | Language-specific FFI adapter tests |
 | `mcp_cli_parity.json` | MCP-to-CLI mapping with intentional asymmetries | `rust/haiai-cli/src/main.rs` (mod tests) |
 | `contract_endpoints.json` | HTTP method + path + auth for each endpoint | Rust + Python + Node + Go contract tests |

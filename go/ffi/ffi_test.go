@@ -46,6 +46,22 @@ func TestClientMethodAfterClose(t *testing.T) {
 	}
 }
 
+// TestVerifyAgentDnsRecordIsNative verifies the call through libhaiigo. Rust
+// refuses a broken key before any DNS lookup, which would fail here because
+// nothing answers at this resolver.
+func TestVerifyAgentDnsRecordIsNative(t *testing.T) {
+	client, err := NewClient(`{"jacs_id":"test-dns:1","dns_resolver":"http://127.0.0.1:9/resolve"}`)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer client.Close()
+
+	_, err = client.VerifyAgentDnsRecord("agent.example.com", "agent-1", "not a public key")
+	if err == nil || !strings.Contains(err.Error(), "PUBLIC KEY") {
+		t.Fatalf("expected a public key error, got: %v", err)
+	}
+}
+
 // TestParseEnvelopeOK verifies parsing a successful envelope.
 func TestParseEnvelopeOK(t *testing.T) {
 	raw, err := parseEnvelope(`{"ok":{"hello":"world"}}`)

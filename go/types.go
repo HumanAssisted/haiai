@@ -297,7 +297,13 @@ type RegisterResult struct {
 	DataDirectory  string `json:"data_directory"`
 	KeyDirectory   string `json:"key_directory"`
 	Domain         string `json:"domain"`
-	DNSRecord      string `json:"dns_record"`
+	// DNSRecord is one zone-file line: name, TTL, type and quoted value. A DNS
+	// console wants DNSOwner and DNSRecordValue. Without a domain all are empty.
+	DNSRecord string `json:"dns_record"`
+	// DNSOwner is the name of the DNS record.
+	DNSOwner string `json:"dns_owner"`
+	// DNSRecordValue is the bare TXT value of the DNS record.
+	DNSRecordValue string `json:"dns_record_value"`
 
 	// From RegistrationResult
 	Success            bool                `json:"success"`
@@ -308,6 +314,22 @@ type RegisterResult struct {
 	Message            string              `json:"message,omitempty"`
 	RegistrationStatus *string             `json:"registration_status,omitempty"`
 	Email              *string             `json:"email,omitempty"`
+}
+
+// SetupInstructions is the DNS record that JACS tells the owner of an agent to
+// publish, in the forms that DNS consoles and tools want.
+type SetupInstructions struct {
+	// DNSOwner is the name of the TXT record: _v1.agent.jacs.<domain>.
+	DNSOwner string `json:"dns_owner"`
+	// DNSRecordValue is the bare TXT value: v=jacs; ...
+	DNSRecordValue string `json:"dns_record_value"`
+	// DNSRecordBind is the whole record as one zone-file line.
+	DNSRecordBind string `json:"dns_record_bind"`
+	// ProviderCommands holds ready commands for bind, route53, gcloud, azure
+	// and cloudflare.
+	ProviderCommands map[string]string `json:"provider_commands"`
+	// DNSSECInstructions says how to turn on DNSSEC at each provider.
+	DNSSECInstructions map[string]string `json:"dnssec_instructions"`
 }
 
 // RegistrationEntry is an individual registration record returned by the server.

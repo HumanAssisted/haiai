@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-var _ FFIRegistrationClient = (*mockFFIClient)(nil)
+var _ FFIDNSClient = (*mockFFIClient)(nil)
 
-// mockFFIClient implements FFIRegistrationClient by delegating to an httptest.Server.
+// mockFFIClient implements FFIDNSClient by delegating to an httptest.Server.
 // This bridges the old httptest-based tests with the new FFI-based client.
 type mockFFIClient struct {
 	// httpHandler is called for each FFI method; the mock routes the method
@@ -33,6 +33,7 @@ type mockFFIClient struct {
 	// exportAgentJSONFn overrides ExportAgentJSON. Tests can override this.
 	exportAgentJSONFn            func() (json.RawMessage, error)
 	exportRegistrationIdentityFn func() (json.RawMessage, error)
+	getSetupInstructionsFn       func(domain string, ttl uint32) (json.RawMessage, error)
 	// verifyA2AArtifactFn overrides VerifyA2AArtifact. Tests can override this.
 	verifyA2AArtifactFn func(wrappedJSON string) (json.RawMessage, error)
 	// rotateKeysFn overrides RotateKeys for unit tests. If nil, falls back to doPost.
@@ -436,6 +437,10 @@ func (m *mockFFIClient) VerifyAgentDocument(requestJSON string) (json.RawMessage
 	return m.doPostNoAuth("/api/v1/agents/verify", json.RawMessage(requestJSON))
 }
 
+func (m *mockFFIClient) VerifyAgentDnsRecord(domain, agentID, publicKeyPEM string) (json.RawMessage, error) {
+	return nil, fmt.Errorf("mock: VerifyAgentDnsRecord not implemented")
+}
+
 // --- Benchmarks ---
 
 func (m *mockFFIClient) Benchmark(name, tier string) (json.RawMessage, error) {
@@ -525,6 +530,13 @@ func (m *mockFFIClient) ExportRegistrationIdentity() (json.RawMessage, error) {
 		return m.exportRegistrationIdentityFn()
 	}
 	return nil, fmt.Errorf("mock: ExportRegistrationIdentity not implemented")
+}
+
+func (m *mockFFIClient) GetSetupInstructions(domain string, ttl uint32) (json.RawMessage, error) {
+	if m.getSetupInstructionsFn != nil {
+		return m.getSetupInstructionsFn(domain, ttl)
+	}
+	return nil, fmt.Errorf("mock: GetSetupInstructions not implemented")
 }
 
 func (m *mockFFIClient) ExportAgentJSON() (json.RawMessage, error) {

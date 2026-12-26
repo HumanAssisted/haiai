@@ -1,7 +1,7 @@
 {
   "description": "CLI command parity contract. The haiai binary must expose exactly these subcommands. Tests verify bidirectional parity between this fixture and the Commands enum.",
   "version": "1.2.0",
-  "total_command_count": 38,
+  "total_command_count": 39,
   "commands": [
     {
       "name": "init",
@@ -10,6 +10,10 @@
     {
       "name": "register",
       "args": ["key:string", "config_path:string?"]
+    },
+    {
+      "name": "publish",
+      "args": ["domain:string?", "out:string?", "check:bool", "dns_resolver:string?", "allow_private_addresses:bool", "a2a:string?", "provider:string?", "json:bool"]
     },
     {
       "name": "mcp",

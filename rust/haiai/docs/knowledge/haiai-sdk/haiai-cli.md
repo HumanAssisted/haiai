@@ -35,7 +35,11 @@ haiai verify-text hello.txt --strict
 `init` generates encrypted keys and writes `jacs.config.json`. Signing appends
 an inline JACS signature and saves `hello.txt.bak`; verification should report
 all signatures valid and exit 0. These operations need no HAI account or API.
-An optional `--domain example.com` configures DNS verification information.
+With an optional `--domain example.com`, `init` also prints the DNS TXT record
+to publish for the agent: its name, type and value, and the same record as one
+zone-file line. Then `haiai publish --out ./public` writes the files for that
+domain, and `haiai publish --check` tests what the domain serves. See
+[Publish your identity at your domain](../../README.md#publish-your-identity-at-your-domain).
 
 Options:
 
@@ -133,6 +137,7 @@ Use `haiai --help` and `haiai <command> --help` for the complete parser referenc
 |---------|-------------|
 | `init` | Create keys/config; defaults to registration, use `--register=false` locally |
 | `register` | Manually enroll an existing local identity with `--key` and optional `--config-path` |
+| `publish` | Write the public identity files for your domain with `--out DIR`, or test the domain with `--check` |
 | `hello` | Authenticated handshake with HAI |
 | `status` | Check registration and verification status |
 | `update` | Update agent metadata and re-sign |
@@ -214,6 +219,7 @@ the server logs `event=mcp_local_signing_denied` and falls back to `verify-only`
 | `JACS_KEY_DIRECTORY` | Override key directory |
 | `JACS_CONFIG_FILE` | Override config file path |
 | `HAI_URL` | HAI.AI API base URL (default: `https://hai.ai`) |
+| `HAI_DNS_RESOLVER` | Who answers the DNS lookup of `publish --check`: `system` (default), or the `https://` URL of a DNS-over-HTTPS server. `--dns-resolver` overrules it |
 | `HAI_REQUEST_AUTH_AUDIENCE` | API ingress audience for ordinary requests and remote records (default when absent: `hai.ai`) |
 | `RUST_LOG` | Logging level (default: `info,rmcp=warn`) |
 

@@ -352,6 +352,9 @@ impl<P: JacsProvider> JacsProvider for RemoteJacsProvider<P> {
     fn export_registration_identity(&self) -> Result<(String, String)> {
         self.inner.export_registration_identity()
     }
+    fn setup_instructions(&self, domain: &str, ttl: u32) -> Result<Value> {
+        self.inner.setup_instructions(domain, ttl)
+    }
     fn sign_string(&self, message: &str) -> Result<String> {
         self.inner.sign_string(message)
     }
@@ -1232,16 +1235,24 @@ fn registry_key_to_raw(
 ) -> Result<Vec<u8>> {
     use jacs::protocol::SigningAlgorithm;
     let raw = crate::key_format::extract_public_key_bytes(pem)?;
-    let detected = jacs::crypt::detect_algorithm_from_public_key(&raw)
-        .map_err(|_| HaiError::Provider("unsupported registry key".into()))?;
-    let profile = SigningAlgorithm::from_wire_str(detected.as_ref())
-        .ok_or_else(|| HaiError::Provider("unsupported registry key algorithm".into()))?;
+    // An ES256 key counts only if the registry says so. No other key has the
+    // length of its uncompressed point.
+    let es256 =
+        algorithm.and_then(SigningAlgorithm::from_wire_str) == Some(SigningAlgorithm::Es256);
+    let profile = if es256 && raw.len() == 65 {
+        SigningAlgorithm::Es256
+    } else {
+        let detected = jacs::crypt::detect_algorithm_from_public_key(&raw)
+            .map_err(|_| HaiError::Provider("unsupported registry key".into()))?;
+        SigningAlgorithm::from_wire_str(detected.as_ref())
+            .ok_or_else(|| HaiError::Provider("unsupported registry key algorithm".into()))?
+    };
     let matches = match profile {
+        SigningAlgorithm::Es256 => true,
         SigningAlgorithm::CompositeMldsa87P384 => algorithm == Some(crate::HYBRID_ALGORITHM),
         SigningAlgorithm::Ed25519 | SigningAlgorithm::Pq2025 => {
             algorithm.is_none_or(|label| SigningAlgorithm::from_wire_str(label) == Some(profile))
         }
-        _ => false,
     };
     let reported = reported
         .as_deref()
@@ -1623,6 +1634,37 @@ mod tests {
         let pem = crate::key_format::normalize_public_key_pem(&pq);
         assert_eq!(registry_key_to_raw(&pem, None, Some("pq2025")).unwrap(), pq);
         assert!(registry_key_to_raw(&pem, None, Some("ed25519")).is_err());
+    }
+
+    #[cfg(feature = "jacs-crate")]
+    #[test]
+    fn registry_keys_may_be_spki_and_must_match_their_label() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../fixtures/dns_record_vectors.json"))
+                .unwrap();
+        for agent in vectors["valid_spki"].as_array().unwrap() {
+            let pem = agent["public_key_pem"].as_str().unwrap();
+            let bytes =
+                |field: &str| jacs::crypt::base64_decode(agent[field].as_str().unwrap()).unwrap();
+            let (raw, spki) = (
+                bytes("public_key_raw_base64"),
+                bytes("public_key_spki_der_base64"),
+            );
+            let own = agent["algorithm"].as_str().unwrap();
+            for reported in [None, Some(raw.clone()), Some(spki)] {
+                assert_eq!(registry_key_to_raw(pem, reported, Some(own)).unwrap(), raw);
+            }
+            for other in ["ed25519", "pq2025", crate::HYBRID_ALGORITHM, "es256"] {
+                if other != own {
+                    assert!(registry_key_to_raw(pem, None, Some(other)).is_err());
+                }
+            }
+        }
+        // Without a label an ES256 key is not guessed.
+        let es256 = &vectors["valid_spki"][3];
+        assert_eq!(es256["algorithm"], "es256");
+        let pem = es256["public_key_pem"].as_str().unwrap();
+        assert!(registry_key_to_raw(pem, None, None).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2495,6 +2537,7 @@ mod tests {
     fn save_memory_reads_memory_md_when_no_arg() {
         // Tests the file-fallback path. Verifies behavior without HTTP — the
         // store_typed_doc helper reads MEMORY.md if `content` is None.
+        let _guard = crate::test_support::env_lock();
         let dir = tempfile::tempdir().expect("tmp");
         let prev_cwd = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(dir.path()).expect("chdir");

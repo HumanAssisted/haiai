@@ -38,6 +38,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { JacsAgent } from '@hai.ai/jacs';
 import { HaiClient, HYBRID_ALGORITHM } from '../src/client.js';
+import { FFIClientAdapter } from '../src/ffi-client.js';
 import { TEST_PASSWORD } from './setup.js';
 
 const dynamicRequire = createRequire(import.meta.url);
@@ -398,6 +399,14 @@ describeWhenAvailable('haiinpm native FFI smoke test', () => {
     }
   }, 30_000);
 
+  it('verifyAgentDnsRecord refuses a broken key in Rust, before any DNS lookup', async () => {
+    // Nothing answers at this resolver, so an earlier lookup would fail.
+    const native = new FFIClientAdapter('{"dns_resolver":"http://127.0.0.1:9/resolve"}');
+    await expect(
+      native.verifyAgentDnsRecord('agent.example.com', 'agent-1', 'not a public key'),
+    ).rejects.toThrow('PUBLIC KEY');
+  });
+
   it(
     'buildRequestAuthHeader carries binary bytes through the public native facade',
     async (ctx: TaskContext) => {
@@ -432,6 +441,13 @@ describeWhenAvailable('haiinpm native FFI smoke test', () => {
           expect(claims[field]).toEqual(expected[field]);
         }
         expect(claims.audience).toBe(audience);
+
+        const record = await client.getSetupInstructions('agent.example.com');
+        expect(record.dnsOwner).toBe('_v1.agent.jacs.agent.example.com.');
+        expect(record.dnsRecordValue).toMatch(/^v=jacs; jacs_agent_id=/);
+        expect(record.dnsRecordBind).toBe(
+          `${record.dnsOwner} 3600 IN TXT "${record.dnsRecordValue}"`,
+        );
         expect(claims.target).toBe('/api/example?q=a%20b');
 
         await expect(

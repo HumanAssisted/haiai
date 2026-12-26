@@ -220,9 +220,9 @@ fn urls_have_same_origin(previous: &url::Url, next: &url::Url) -> bool {
         && next.password().is_none()
 }
 
-fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() > MAX_REDIRECTS {
+pub(crate) fn same_origin_redirect_policy(max_redirects: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > max_redirects {
             return attempt.error(std::io::Error::other("too many redirects"));
         }
         let Some(previous) = attempt.previous().last() else {
@@ -342,7 +342,7 @@ impl<P: JacsProvider> HaiClient<P> {
 
         let http = reqwest::Client::builder()
             .timeout(options.timeout)
-            .redirect(same_origin_redirect_policy())
+            .redirect(same_origin_redirect_policy(MAX_REDIRECTS))
             .default_headers(default_headers.clone())
             .build()?;
         let authenticated_http = reqwest::Client::builder()

@@ -10,6 +10,15 @@ type FFIRegistrationClient interface {
 	ExportRegistrationIdentity() (json.RawMessage, error)
 }
 
+// FFIDNSClient extends FFIRegistrationClient with the native calls for the DNS
+// record of an agent. It is separate so that existing custom clients keep
+// compiling.
+type FFIDNSClient interface {
+	FFIRegistrationClient
+	VerifyAgentDnsRecord(domain, agentID, publicKeyPEM string) (json.RawMessage, error)
+	GetSetupInstructions(domain string, ttl uint32) (json.RawMessage, error)
+}
+
 // FFIClient defines the interface for the Rust FFI layer.
 // This is satisfied by ffi.Client (CGo) and by test mocks.
 // Every method returns either json.RawMessage (the "ok" payload) or an error.

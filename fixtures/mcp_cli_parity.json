@@ -52,6 +52,7 @@
   "cli_only": [
     { "name": "init", "reason": "Creates a new local identity, optionally submitting registration; existing-identity enrollment is paired separately." },
     { "name": "mcp", "reason": "Starts the MCP server itself" },
+    { "name": "publish", "reason": "Writes files to upload for the owner's domain, or checks that domain" },
     { "name": "update", "reason": "Local agent metadata update" },
     { "name": "rotate", "reason": "Local key rotation" },
     { "name": "migrate", "reason": "Local schema migration" },
