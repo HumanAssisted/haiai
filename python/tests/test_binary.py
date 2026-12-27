@@ -178,6 +178,15 @@ class TestGetBinaryVersion:
         stub.chmod(0o755)
         assert _get_binary_version(stub) is None
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Shell stubs need Unix")
+    def test_returns_none_on_nonzero_exit(self, tmp_path):
+        from haiai._binary import _get_binary_version
+
+        stub = tmp_path / "haiai"
+        stub.write_text('#!/bin/sh\necho "haiai 0.4.1"\nexit 1\n')
+        stub.chmod(0o755)
+        assert _get_binary_version(stub) is None
+
     def test_returns_none_for_missing(self):
         from haiai._binary import _get_binary_version
 
@@ -285,6 +294,232 @@ class TestFindBinaryResolution:
                         return_value=None,
                     ):
                         assert _binary.find_binary() is None
+
+    def test_path_major_minor_exact_match_not_prefix(self, tmp_path):
+        """0.40.0 must not match SDK 0.4.x via naive string prefix."""
+        from haiai import _binary
+
+        major, minor = _binary._SDK_VERSION.split(".")[:2]
+        wrong_minor = f"{major}.{minor}0.0"
+        path_bin = _make_stub(tmp_path / "sys" / "haiai", wrong_minor)
+
+        with self._no_env(), self._no_bundled():
+            with patch.object(Path, "cwd", return_value=tmp_path):
+                with patch("shutil.which", return_value=str(path_bin)):
+                    with patch(
+                        "haiai._binary._get_binary_version",
+                        return_value=wrong_minor,
+                    ):
+                        assert _binary.find_binary() is None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX scripts need Unix")
+    def test_path_skips_python_wrapper_and_finds_later_native_binary(self, tmp_path):
+        """A console-script wrapper earlier on PATH must not recurse or shadow a real binary."""
+        import os
+
+        from haiai import _binary
+
+        wrapper_dir = tmp_path / "venv_bin"
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / "haiai"
+        wrapper.write_text(
+            f"#!{sys.executable}\nfrom haiai._binary import main\nif __name__ == '__main__':\n    main()\n"
+        )
+        wrapper.chmod(0o755)
+
+        native_dir = tmp_path / "native_bin"
+        native_bin = _make_stub(native_dir / "haiai", _binary._SDK_VERSION)
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("HAIAI_BINARY_PATH", _binary._PROBE_ENV_VAR)
+        }
+        env["PATH"] = f"{wrapper_dir}{os.pathsep}{native_dir}"
+
+        with patch.dict("os.environ", env, clear=True), self._no_bundled():
+            with patch.object(Path, "cwd", return_value=tmp_path):
+                assert _binary.find_binary() == native_bin
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX scripts need Unix")
+    def test_wrapper_alone_on_path_fails_fast_without_recursion(self, tmp_path):
+        """Running the wrapper when it is the only `haiai` on PATH must fail fast, never recurse."""
+        import os
+        import subprocess
+        import time
+
+        from haiai import _binary
+
+        src_dir = Path(_binary.__file__).resolve().parent.parent
+        wrapper_dir = tmp_path / "venv_bin"
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / "haiai"
+        # Mirror a pip/uv console script pointing at a package without a bundled binary.
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            f"import sys\n"
+            f"sys.path.insert(0, {str(src_dir)!r})\n"
+            f"from haiai import _binary\n"
+            f"_binary.__file__ = '/nonexistent/_binary.py'\n"
+            f"_binary.main()\n"
+        )
+        wrapper.chmod(0o755)
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("HAIAI_BINARY_PATH", _binary._PROBE_ENV_VAR)
+        }
+        env["PATH"] = str(wrapper_dir)
+
+        started = time.monotonic()
+        proc = subprocess.run(
+            [str(wrapper), "--version"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        elapsed = time.monotonic() - started
+        assert proc.returncode != 0
+        assert "haiai binary not found" in proc.stderr
+        assert elapsed < 3.0, f"wrapper took {elapsed:.2f}s (possible recursion)"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX scripts need Unix")
+    def test_opaque_wrapper_on_path_stopped_by_probe_env_guard(self, tmp_path):
+        """Even a shell wrapper without 'haiai._binary' in its header cannot recurse."""
+        import os
+        import subprocess
+        import time
+
+        from haiai import _binary
+
+        src_dir = Path(_binary.__file__).resolve().parent.parent
+        wrapper_dir = tmp_path / "opaque_bin"
+        wrapper_dir.mkdir()
+        probe_log = tmp_path / "probe.log"
+        # Use `from haiai import _binary as b` so _is_python_wrapper_script returns False
+        # and the _HAIAI_BINARY_PROBE guard is genuinely exercised.
+        wrapper = wrapper_dir / "haiai"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'echo "${{_HAIAI_BINARY_PROBE:-unset}}" >> "{probe_log}"\n'
+            f'exec "{sys.executable}" -c '
+            f'"import sys; sys.path.insert(0, {str(src_dir)!r}); '
+            'from haiai import _binary as b; b.__file__=\'/nonexistent/_binary.py\'; b.main()" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        assert _binary._is_python_wrapper_script(wrapper) is False
+
+        launcher = tmp_path / "launcher.py"
+        launcher.write_text(
+            f"import sys\n"
+            f"sys.path.insert(0, {str(src_dir)!r})\n"
+            f"from haiai import _binary as b\n"
+            f"b.__file__ = '/nonexistent/_binary.py'\n"
+            f"b.main()\n"
+        )
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("HAIAI_BINARY_PATH", _binary._PROBE_ENV_VAR)
+        }
+        env["PATH"] = str(wrapper_dir)
+
+        started = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, str(launcher), "--version"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        elapsed = time.monotonic() - started
+        assert proc.returncode != 0
+        assert "haiai binary not found" in proc.stderr
+        assert probe_log.read_text().splitlines() == ["1"]
+        assert elapsed < 3.0, f"opaque wrapper took {elapsed:.2f}s (possible recursion)"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX scripts need Unix")
+    def test_relative_and_empty_path_entries_preserve_candidate_identity(
+        self, tmp_path, monkeypatch
+    ):
+        """PATH with `.` or empty component must find native binary without re-invoking wrapper."""
+        import os
+
+        from haiai import _binary
+
+        wrapper_dir = tmp_path / "wrapper_bin"
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / "haiai"
+        wrapper.write_text(
+            f"#!{sys.executable}\nfrom haiai._binary import main\nmain()\n"
+        )
+        wrapper.chmod(0o755)
+
+        native_dir = tmp_path / "cwd_bin"
+        native_bin = _make_stub(native_dir / "haiai", _binary._SDK_VERSION)
+        monkeypatch.chdir(native_dir)
+
+        for path_value in (f"{wrapper_dir}:.", f"{wrapper_dir}:"):
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("HAIAI_BINARY_PATH", _binary._PROBE_ENV_VAR)
+            }
+            env["PATH"] = path_value
+            with patch.dict("os.environ", env, clear=True), self._no_bundled():
+                found = _binary.find_binary()
+                assert found is not None
+                assert found.resolve() == native_bin.resolve()
+
+    def test_run_binary_refuses_to_exec_self_even_via_env_override(self, tmp_path):
+        """HAIAI_BINARY_PATH pointing at the running wrapper must fail without exec/subprocess."""
+        from haiai import _binary
+
+        self_script = _make_stub(tmp_path / "haiai", _binary._SDK_VERSION)
+        with (
+            patch.dict("os.environ", {"HAIAI_BINARY_PATH": str(self_script)}),
+            patch.object(sys, "argv", [str(self_script), "--version"]),
+            patch("os.execv") as mock_execv,
+            patch("subprocess.run") as mock_run,
+        ):
+            with pytest.raises(FileNotFoundError, match="Refusing to exec"):
+                _binary.run_binary(["--version"])
+            mock_execv.assert_not_called()
+            mock_run.assert_not_called()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="FIFOs require Unix")
+    def test_wrapper_detector_skips_fifo(self, tmp_path):
+        """Executable FIFO must not be opened by header inspection."""
+        import os
+
+        from haiai import _binary
+
+        fifo = tmp_path / "haiai"
+        os.mkfifo(fifo)
+        fifo.chmod(0o755)
+        assert _binary._is_python_wrapper_script(fifo) is False
+
+    def test_probe_env_prevents_recursive_run_binary(self, tmp_path):
+        """Setting the internal probe env var must skip PATH lookup and abort run_binary."""
+        import os
+
+        from haiai import _binary
+
+        path_bin = _make_stub(tmp_path / "sys" / "haiai", _binary._SDK_VERSION)
+        env = {k: v for k, v in os.environ.items() if k != "HAIAI_BINARY_PATH"}
+        env[_binary._PROBE_ENV_VAR] = "1"
+
+        with patch.dict("os.environ", env, clear=True), self._no_bundled():
+            with patch.object(Path, "cwd", return_value=tmp_path):
+                with patch("shutil.which", return_value=str(path_bin)):
+                    assert _binary.find_binary() is None
+            with pytest.raises(FileNotFoundError, match="recursively"):
+                _binary.run_binary(["--version"])
 
 
 def test_sdk_version_matches_pyproject():
